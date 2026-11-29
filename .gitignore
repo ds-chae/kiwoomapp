@@ -18,3 +18,4 @@
 __pycache__/
 /pi-*.sqlite3*
 /pi-keys/
+/dummy.txt
