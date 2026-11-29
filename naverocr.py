@@ -2,16 +2,22 @@ import requests
 import uuid
 import time
 import json
-
-api_url = 'https://sx17qwedz7.apigw.ntruss.com/custom/v1/37154/5ca6687105b044bda966c909ce90086ca659389fd480b305a09d43a0aa1d8ba9/general'
-secret_key = 'bkZBWEl6U2dtb3pmeUpqZGhWWlZqb1ZQU3JnU3VLRk4='
+import sys
+from pathlib import Path
 
 def request_ocr(image_file):
+	config_path = Path(__file__).resolve().with_name('naverocr.json')
+	with config_path.open(encoding='utf-8-sig') as config_file:
+		config = json.load(config_file)
+
+	api_url = config['api_url']
+	secret_key = config['secret_key']
+
 	try:
 		request_json = {
 		    'images': [
 		        {
-		            'format': 'jpg',
+		            'format': Path(image_file).suffix.lstrip('.').lower().replace('jpeg', 'jpg'),
 		            'name': 'demo'
 		        }
 		    ],
@@ -21,22 +27,22 @@ def request_ocr(image_file):
 		}
 
 		payload = {'message': json.dumps(request_json).encode('UTF-8')}
-		files = [
-		  ('file', open(image_file,'rb'))
-		]
-		headers = {
-		  'X-OCR-SECRET': secret_key
-		}
-
-		response = requests.request("POST", api_url, headers=headers, data = payload, files = files)
+		headers = {'X-OCR-SECRET': secret_key}
+		with open(image_file, 'rb') as image:
+			response = requests.request(
+				'POST', api_url, headers=headers, data=payload, files={'file': image}
+			)
 		return response
 	except Exception as ex:
 		print(str(ex))
 
 if __name__=="__main__":
-	image_file = 'c:/temp/file.png'
+	image_file = sys.argv[1] if len(sys.argv) > 1 else 'c:/temp/test-image.jpg'
 
 	response = request_ocr(image_file)
+	if response is None:
+		raise SystemExit(1)
+	response.raise_for_status()
 	# 원래 코드는 print(response.text.encode('utf8'))이지만 수정
 	for i in response.json()['images'][0]['fields']:
 	    text = i['inferText']
