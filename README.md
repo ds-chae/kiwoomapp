@@ -78,7 +78,7 @@ Pi는 수신 순번을 `/home/ubuntu/pi-data/pi-chat-state.sqlite3`에 기록합
 기존 응답 기록은 이전 형식으로 표시됩니다.
 
 ```bash
-sudo apt-get install python3-requests python3-cryptography
+sudo apt-get install python3-requests python3-cryptography fswebcam
 ```
 
 root 소유, 권한 `0600`으로 `/etc/kiwoom-pi-chat.env`를 만들어 아래 값을
@@ -88,6 +88,7 @@ root 소유, 권한 `0600`으로 `/etc/kiwoom-pi-chat.env`를 만들어 아래 �
 PI_SERVER_URL=https://example.net
 PI_CHAT_DEVICE_TOKEN=<서버에 설정한 토큰>
 # PI_CA_BUNDLE=/home/ubuntu/keys/server-ca.pem
+# PI_CAMERA_DEVICE=/dev/video0
 ```
 
 ```bash
@@ -107,6 +108,30 @@ Pi의 로컬 날짜를 기준으로 `/tmp/piyyyymmdd.log`에 폴링과 응답 �
 | `POST /stock/api/pi-chat` | 로그인 세션 | 메시지와 Base64 서명 등록 |
 | `POST /stock/api/pi-chat/next` | Pi Bearer 토큰 | 연결 시각 갱신 및 가장 오래된 대기 메시지 조회 |
 | `POST /stock/api/pi-chat/{id}/result` | Pi Bearer 토큰 | `outcome`과 `reply` 저장 및 대기열의 서명 제거. `reply` 형식은 `[수신 순번] 받은 메시지` |
+
+### USB 카메라
+
+Pi는 메시지 폴링과 별도로 2초 간격으로 USB 카메라에서 320×240
+YUYV 프레임을 촬영해 JPEG로 서버에 전송합니다. 기본 장치는
+`/dev/video0`이며, 다른 장치는
+`PI_CAMERA_DEVICE`로 선택합니다. 서비스는 카메라 접근을 위해 `video`
+그룹 권한으로도 실행됩니다.
+
+PC에서 `/stock/pi-camera`에 접속하고 로그인하면 이미지가 서버에 도착한
+최신순으로 표시됩니다. **새로고침**으로 새 이미지를 불러오고
+**이전 이미지 더 보기**로 다음 50건을 조회합니다. **전체 삭제**는
+저장된 카메라 이미지를 모두 삭제합니다. Pi가 계속 실행 중이면
+삭제 이후에 도착한 이미지부터 다시 표시됩니다.
+
+이미지는 서버의 기존 `PI_CHAT_DB`에 보관합니다. HTTPS 프록시에서
+`/stock/pi-camera`와 `/stock/api/pi-chat/images` 하위 경로를 전달합니다.
+
+| API | 인증 | 동작 |
+| --- | --- | --- |
+| `POST /stock/api/pi-chat/images` | Pi Bearer 토큰 | `image/jpeg` 본문을 최대 2 MiB까지 저장 |
+| `GET /stock/api/pi-chat/images` | 로그인 세션 | 최신 이미지 목록. `before`로 이전 페이지 조회 |
+| `GET /stock/api/pi-chat/images/{id}` | 로그인 세션 | JPEG 조회 |
+| `DELETE /stock/api/pi-chat/images` | 로그인 세션 | 저장된 이미지 전체 삭제 |
 
 ## Raspberry Pi 작업 관리
 

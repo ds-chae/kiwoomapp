@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
+
+MAX_IMAGE_BYTES = 2 * 1024 * 1024
 
 
 class Message(BaseModel):
@@ -46,6 +49,11 @@ def init_chat_db():
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 polled_at REAL NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS camera_images (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                uploaded_at REAL NOT NULL,
+                jpeg BLOB NOT NULL
+            );
         """)
         db.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
@@ -65,6 +73,11 @@ def require_pi(authorization: str = Header(default="")):
         raise HTTPException(503, "Pi chat device token is missing")
     if not hmac.compare_digest(authorization.encode(), f"Bearer {token}".encode()):
         raise HTTPException(401, "Invalid device token")
+
+
+def save_camera_image(jpeg: bytes):
+    with closing(connect()) as db, db:
+        db.execute("INSERT INTO camera_images (uploaded_at, jpeg) VALUES (?, ?)", (time.time(), jpeg))
 
 
 def create_chat_router(require_login):
@@ -128,5 +141,44 @@ def create_chat_router(require_login):
                 if row.fetchone() is None:
                     raise HTTPException(404, "Unknown message")
                 raise HTTPException(409, "Result already recorded")
+
+    @router.post("/images", status_code=204, dependencies=[Depends(require_pi)])
+    async def upload_camera_image(request: Request):
+        if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "image/jpeg":
+            raise HTTPException(415, "Expected image/jpeg")
+        image = bytearray()
+        async for chunk in request.stream():
+            if len(image) + len(chunk) > MAX_IMAGE_BYTES:
+                raise HTTPException(413, "Image exceeds 2 MiB")
+            image.extend(chunk)
+        if not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
+            raise HTTPException(422, "Invalid JPEG")
+        await run_in_threadpool(save_camera_image, bytes(image))
+
+    @router.get("/images", dependencies=[Depends(require_login)])
+    def list_camera_images(response: Response, before: int | None = None):
+        response.headers["Cache-Control"] = "no-store"
+        with closing(connect()) as db:
+            query = "SELECT id, uploaded_at FROM camera_images"
+            if before is None:
+                rows = db.execute(query + " ORDER BY id DESC LIMIT 51").fetchall()
+            else:
+                rows = db.execute(query + " WHERE id < ? ORDER BY id DESC LIMIT 51", (before,)).fetchall()
+        return {"images": [dict(row) for row in rows[:50]], "next_before": rows[49]["id"] if len(rows) > 50 else None}
+
+    @router.get("/images/{image_id}", dependencies=[Depends(require_login)])
+    def get_camera_image(image_id: int):
+        with closing(connect()) as db:
+            row = db.execute("SELECT jpeg FROM camera_images WHERE id = ?", (image_id,)).fetchone()
+        if row is None:
+            raise HTTPException(404, "Image not found")
+        return Response(row["jpeg"], media_type="image/jpeg", headers={
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        })
+
+    @router.delete("/images", status_code=204, dependencies=[Depends(require_login)])
+    def delete_camera_images():
+        with closing(connect()) as db, db:
+            db.execute("DELETE FROM camera_images")
 
     return router

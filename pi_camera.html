@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Pi 카메라</title>
+    <style>
+        body { margin: 2rem auto; max-width: 75rem; padding: 0 1rem; color: #182534; font: 1rem system-ui; }
+        button { padding: .5rem .8rem; font: inherit; }
+        #delete { color: #9b1231; }
+        #gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem; }
+        figure { margin: 0; padding: .75rem; background: #edf3f8; border-radius: .5rem; }
+        img { width: 100%; aspect-ratio: 4 / 3; object-fit: contain; display: block; background: #182534; }
+        figcaption { padding-top: .5rem; }
+    </style>
+</head>
+<body>
+    <nav><a href="/stock/">잔고 화면</a> · <a href="/stock/pi-chat">Pi 메시지</a></nav>
+    <h1>Pi 카메라</h1>
+    <button id="refresh" type="button">새로고침</button>
+    <button id="delete" type="button">전체 삭제</button>
+    <p id="status" role="status"></p>
+    <main id="gallery" aria-label="최근 카메라 이미지"></main>
+    <p><button id="more" type="button" hidden>이전 이미지 더 보기</button></p>
+    <script>
+        const api = '/stock/api/pi-chat/images';
+        const gallery = document.querySelector('#gallery');
+        const status = document.querySelector('#status');
+        const refresh = document.querySelector('#refresh');
+        const remove = document.querySelector('#delete');
+        const more = document.querySelector('#more');
+        let before = null;
+
+        async function request(url, method = 'GET') {
+            const response = await fetch(url, {method, cache: 'no-store', signal: AbortSignal.timeout(10000)});
+            if (response.status === 401) location.replace('/stock/login?next=pi-camera');
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return response;
+        }
+
+        async function update(append = false, clear = false) {
+            refresh.disabled = remove.disabled = more.disabled = true;
+            status.textContent = clear ? '이미지를 삭제하는 중입니다.' : '이미지를 불러오는 중입니다.';
+            try {
+                if (clear) {
+                    await request(api, 'DELETE');
+                    gallery.replaceChildren();
+                    before = null;
+                    more.hidden = true;
+                }
+                const query = append ? '?before=' + encodeURIComponent(before) : '';
+                const {images, next_before} = await (await request(api + query)).json();
+                const items = images.map(item => {
+                    const figure = document.createElement('figure');
+                    const picture = document.createElement('img');
+                    const caption = document.createElement('figcaption');
+                    picture.src = api + '/' + item.id;
+                    picture.alt = 'Pi 카메라 이미지';
+                    picture.loading = 'lazy';
+                    caption.textContent = new Date(item.uploaded_at * 1000).toLocaleString('ko-KR');
+                    figure.append(picture, caption);
+                    return figure;
+                });
+                if (append) gallery.append(...items);
+                else gallery.replaceChildren(...items);
+                before = next_before;
+                more.hidden = before === null;
+                status.textContent = gallery.childElementCount ? '' : '저장된 이미지가 없습니다.';
+            } catch {
+                status.textContent = '요청을 완료하지 못했습니다. 새로고침 후 확인하세요.';
+            } finally {
+                refresh.disabled = remove.disabled = more.disabled = false;
+            }
+        }
+
+        refresh.addEventListener('click', () => update());
+        more.addEventListener('click', () => update(true));
+        remove.addEventListener('click', () => {
+            if (confirm('현재 저장된 Pi 카메라 이미지를 모두 삭제할까요?')) update(false, true);
+        });
+        update();
+    </script>
+</body>
+</html>

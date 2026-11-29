@@ -2860,6 +2860,14 @@ async def pi_chat_page(token: str | None = Cookie(None, alias="stoken")):
     return HTMLResponse(load_text_file('./pi_chat.html'), headers={"Cache-Control": "no-store"})
 
 
+@app.get("/stock/pi-camera", response_class=HTMLResponse)
+@app.get("/stock/pi-camera/", response_class=HTMLResponse)
+async def pi_camera_page(token: str | None = Cookie(None, alias="stoken")):
+    if not token or not verify_token(token):
+        return RedirectResponse(url="/stock/login?next=pi-camera", status_code=302)
+    return HTMLResponse(load_text_file('./pi_camera.html'), headers={"Cache-Control": "no-store"})
+
+
 @app.get("/images", response_class=HTMLResponse)
 async def images_gallery_page_root(token: str = Cookie(None, alias="stoken")):
     if not token or not verify_token(token):

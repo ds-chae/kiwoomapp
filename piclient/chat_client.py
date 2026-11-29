@@ -6,6 +6,9 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
+import tempfile
+import threading
 import time
 from contextlib import closing
 from datetime import datetime
@@ -77,6 +80,32 @@ def receive_number(db, message_id):
         return db.execute("SELECT seq FROM received WHERE id = ?", (message_id,)).fetchone()[0]
 
 
+def upload_camera_images(api_url, token):
+    device = os.getenv("PI_CAMERA_DEVICE", "/dev/video0")
+    with tempfile.TemporaryDirectory(prefix="pi-camera-") as directory, requests.Session() as session:
+        image_path = Path(directory) / "frame.jpg"
+        session.verify = os.getenv("PI_CA_BUNDLE") or True
+        session.headers.update({"Authorization": "Bearer " + token, "Content-Type": "image/jpeg"})
+        while True:
+            started = time.monotonic()
+            try:
+                capture = subprocess.run(
+                    ["fswebcam", "-q", "-d", device, "-p", "YUYV", "-r", "320x240",
+                     "--no-banner", str(image_path)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=2,
+                )
+                if capture.returncode != 0:
+                    logger.warning("Camera capture failed: %s", capture.stderr.decode("utf-8", "replace").strip())
+                else:
+                    with image_path.open("rb") as image:
+                        response = session.post(f"{api_url}/images", data=image, timeout=2, allow_redirects=False)
+                    logger.log(logging.INFO if response.status_code == 204 else logging.WARNING,
+                               "Camera upload HTTP %s", response.status_code)
+            except (OSError, subprocess.TimeoutExpired, requests.RequestException) as exc:
+                logger.warning("Camera request failed (%s): %s", type(exc).__name__, exc)
+            time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
+
+
 def run():
     base_url = os.environ["PI_SERVER_URL"].rstrip("/")
     url = urlsplit(base_url)
@@ -101,7 +130,10 @@ def run():
             )
         """)
         session.verify = os.getenv("PI_CA_BUNDLE") or True
-        session.headers["Authorization"] = "Bearer " + os.environ["PI_CHAT_DEVICE_TOKEN"]
+        token = os.environ["PI_CHAT_DEVICE_TOKEN"]
+        session.headers["Authorization"] = "Bearer " + token
+        threading.Thread(target=upload_camera_images, args=(api_url, token),
+                         name="pi-camera", daemon=True).start()
         next_cleanup = 0
         logger.info("Pi message client started")
         while True:
