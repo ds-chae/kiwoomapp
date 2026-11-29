@@ -1,8 +1,7 @@
-/home/cds/PycharmProjects/kiwoomapp/venv/bin/python /home/cds/PycharmProjects/kiwoomapp/autotr.py
-Traceback (most recent call last):
-  File "/home/cds/PycharmProjects/kiwoomapp/autotr.py", line 23, in <module>
-    from pi_api import router as pi_task_router
-  File "/home/cds/PycharmProjects/kiwoomapp/pi_api.py", line 17, in <module>
-    from pi_protocol import SignedTask, TaskResult, load_public_key
-  File "/home/cds/PycharmProjects/kiwoomapp/pi_protocol.py", line 7, in <module>
-    from typing import Literal, Self
+location = /tasks {
+    proxy_pass http://127.0.0.1:8006;
+}
+
+location ^~ /tasks/ {
+    proxy_pass http://127.0.0.1:8006;
+}
