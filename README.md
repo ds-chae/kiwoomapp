@@ -87,7 +87,8 @@ Pi의 `/home/ubuntu/kiwoom-pi-client`에 `client.py`, `pi_protocol.py`,
 `/etc/kiwoom-pi-admin-public.pem`에 설치하고,
 `deploy/pi/kiwoom-pi-client.env.example`을 기반으로 root 소유,
 권한 `0600`의 `/etc/kiwoom-pi-client.env`를 설정합니다.
-이 유닛은 상태 DB와 설정 파일을 `/var/lib/kiwoom-pi-client`에 저장합니다.
+이 유닛은 상태 DB를 `/home/ubuntu/state.sqlite3`에, 앱 설정 파일을
+`/var/lib/kiwoom-pi-client/app-config.json`에 저장합니다.
 
 ```bash
 sudo install -m 644 kiwoom-pi-client.service /etc/systemd/system/kiwoom-pi-client.service
