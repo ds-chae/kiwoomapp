@@ -1,0 +1,7 @@
+cryptography>=43
+fastapi>=0.115
+psutil>=6
+pydantic>=2.9
+python-multipart>=0.0.18
+requests>=2.32.4
+uvicorn>=0.30

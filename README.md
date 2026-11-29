@@ -2,6 +2,157 @@
 
 A comprehensive stock trading application using Kiwoom.com API with web-based interface for account management, order execution, and chart visualization.
 
+## Raspberry Pi 작업 관리
+
+서버 한 인스턴스가 Raspberry Pi 한 대의 작업을 관리합니다. Pi는 사설 IP에서
+HTTPS로 서버에 연결할 수 있으면 됩니다. 공유기에서 Pi로 들어오는 포트를
+개방할 필요가 없습니다. 서버는 작업을 SQLite에 저장하며, 등록·조회용 관리자
+토큰과 폴링·결과 보고용 Pi 토큰을 각각 검증합니다.
+
+### 설치와 키 준비
+
+서버, Pi, 관리자 PC에서 Python 3.11 이상과 가상 환경을 사용합니다.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Windows PowerShell에서는 `py -m venv .venv`와
+`.\.venv\Scripts\Activate.ps1`로 가상 환경을 만들고 활성화합니다.
+
+관리자 PC에서 암호화된 Ed25519 개인키와 배포용 공개키를 생성합니다.
+
+```bash
+mkdir -m 700 pi-keys
+openssl genpkey -algorithm ED25519 -aes-256-cbc -out pi-keys/admin-private.pem
+openssl pkey -in pi-keys/admin-private.pem -pubout -out pi-keys/admin-public.pem
+python -c "import secrets; print(secrets.token_urlsafe(32)); print(secrets.token_urlsafe(32))"
+```
+
+첫 번째 토큰은 관리자용, 두 번째 토큰은 Pi용으로 사용합니다. 개인키는
+관리자 PC에 보관하고, 공개키를 서버와 Pi의 서비스 계정이 읽을 수 있는
+고정 경로에 배포합니다. 서비스 계정 외의 사용자가 공개키를 바꿀 수
+없도록 파일과 상위 디렉터리의 쓰기 권한을 제한합니다.
+
+### 서버 실행
+
+| 환경 변수 | 값 |
+| --- | --- |
+| `PI_ADMIN_TOKEN` | 관리자 토큰 |
+| `PI_DEVICE_TOKEN` | Pi 토큰 |
+| `PI_DEVICE_ID` | 예를 들어 `pi-home`. Pi와 작업 서명 시 같은 값 사용 |
+| `PI_PUBLIC_KEY` | 배포한 Ed25519 공개키 PEM 경로 |
+| `PI_TASK_DB` | 영속 SQLite 경로. 기본값은 소스 옆 `pi-tasks.sqlite3` |
+
+서버 계정만 쓸 수 있는 디렉터리에 SQLite를 둡니다. 기존 거래 앱과 같이
+운영할 때는 기존 방식대로 `autotr.py`를 실행하면 작업 라우트도 제공됩니다.
+Pi 관리 API만 운영할 때는 HTTPS 인증서로 독립 실행할 수 있습니다.
+
+```bash
+python -m uvicorn pi_api:app --host 0.0.0.0 --port 8443 \
+  --ssl-certfile /path/to/fullchain.pem --ssl-keyfile /path/to/tls-key.pem
+```
+
+HTTPS 리버스 프록시가 있으면 Uvicorn을 루프백에 바인딩하고 프록시에서
+TLS를 종료해도 됩니다. Pi에 지정하는 서버 이름은 인증서의 이름과 일치해야
+합니다.
+
+### Pi 클라이언트 실행
+
+| 환경 변수 | 값 |
+| --- | --- |
+| `PI_SERVER_URL` | 예를 들어 `https://pi-api.example.net:8443` |
+| `PI_DEVICE_ID`, `PI_DEVICE_TOKEN` | 서버 설정과 같은 장비 ID와 Pi 토큰 |
+| `PI_PUBLIC_KEY` | Pi에 배포한 Ed25519 공개키 PEM 경로 |
+| `PI_STATE_DB` | Pi 전용 계정이 소유한 영속 SQLite 경로 |
+| `PI_CA_BUNDLE` | 사설 CA로 발급한 서버 인증서를 사용할 경우 CA PEM 경로 |
+| `PI_CONFIG_PATH` | `sync_config` 사용 시 전용 JSON 설정 파일의 절대 경로 |
+
+Pi에서 DB와 설정의 상위 디렉터리를 먼저 만들고 전용 서비스 계정으로
+`python client.py`를 실행합니다. 시스템 시간을 동기화하고 하나의 Pi에서
+동일한 상태 DB를 유지합니다. 클라이언트는 평상시 2초마다 폴링하며 작업은
+순차 실행합니다. 응답 전송이 실패하면 저장된 결과를 다시 보고합니다.
+요청 로그는 Pi의 로컬 날짜를 기준으로 `/tmp/piYYYYMMDD.log`에 기록합니다.
+클라이언트는 시작할 때와 실행 중 매분 마지막 수정 시각이 48시간 지난 로그를
+삭제합니다.
+실행 중 프로세스가 종료되면 해당 작업을 재시도하지 않고 재시작 후
+`interrupted` 결과를 보고합니다.
+
+상시 실행에는 `deploy/pi/kiwoom-pi-client.service`를 사용할 수 있습니다.
+Pi의 `/home/ubuntu/kiwoom-pi-client`에 `client.py`, `pi_protocol.py`,
+`requirements.txt`를 복사하고 그 디렉터리에서 `ubuntu` 계정으로
+`.venv`를 만든 뒤 의존성을 설치합니다. 공개키를
+`/etc/kiwoom-pi-admin-public.pem`에 설치하고,
+`deploy/pi/kiwoom-pi-client.env.example`을 기반으로 root 소유,
+권한 `0600`의 `/etc/kiwoom-pi-client.env`를 설정합니다.
+이 유닛은 상태 DB와 설정 파일을 `/var/lib/kiwoom-pi-client`에 저장합니다.
+
+```bash
+sudo install -m 644 kiwoom-pi-client.service /etc/systemd/system/kiwoom-pi-client.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now kiwoom-pi-client.service
+sudo systemctl status --no-pager kiwoom-pi-client.service
+```
+
+| 작업 | 동작 |
+| --- | --- |
+| `get_system_status` | CPU, 메모리, 루트 파일시스템 사용률(%)을 반환 |
+| `restart_app` | 로컬의 `kiwoomapp.service`만 재시작. 호스트에서 Pi 전용 계정에 이 유닛의 재시작 권한을 부여해야 함 |
+| `sync_config` | `{"log_level":"INFO","sample_interval_seconds":30}` 형식의 JSON을 지정된 경로에 원자적으로 교체. 파일은 클라이언트 소유, 권한은 `0600`이며 설정을 읽는 앱은 이 스키마와 읽기 권한이 필요 |
+
+### 작업 제출 및 조회
+
+관리자 PC에서 아래 명령을 실행합니다. 기본 만료 시간은 5분이며
+`--ttl`로 최대 15분까지 지정할 수 있습니다. `sync_config`를 서명할
+때는 `--config config.json`을 추가합니다.
+
+```bash
+python sign_pi_task.py --key pi-keys/admin-private.pem --device pi-home get_system_status
+```
+
+브라우저에서 서버의 `/tasks/ui`를 열고 관리자 토큰을 입력합니다.
+서명 명령이 출력한 JSON을 붙여넣어 등록하고 **작업 조회**를 눌러 상태와
+결과를 확인합니다. API를 직접 사용할 때는 아래 모든 요청에
+`Authorization: Bearer <TOKEN>` 헤더를 넣습니다.
+
+| 요청 | 토큰 | 동작 |
+| --- | --- | --- |
+| `POST /tasks` | 관리자 | 서명된 JSON 등록. 성공 시 201 |
+| `GET /tasks` | 관리자 | 최신 50건과 이전 페이지 커서 조회 |
+| `GET /tasks/next` | Pi | 만료 전 대기 작업 반환. 없으면 204 |
+| `POST /tasks/{id}/result` | Pi | 실행 결과 저장. 동일한 결과 재보고는 204 |
+
+### 관리자용 Qt 앱
+
+관리자 PC에서 작업을 선택한 뒤 **서명하고 제출**을 누르면, 로컬 Ed25519
+개인키로 서명하고 서버의 `POST /tasks`에 HTTPS로 전송합니다. 실행 결과는
+서버의 `/tasks/ui`에서 확인합니다.
+
+```powershell
+python -m pip install -r requirements-admin.txt
+python pi_admin_ui.py
+```
+
+앱에 서버 HTTPS 주소, Pi 장비 ID, 관리자 토큰을 입력합니다. 사설 CA를
+사용하는 서버라면 CA 인증서 PEM 파일도 선택합니다. 개인키 기본 경로는
+`pi-keys/admin-private.pem`입니다. 같은 Windows 계정으로 생성한
+`admin-private-password.clixml`이 개인키 옆에 있으면 암호 입력란을
+비워도 됩니다. 다른 개인키의 암호는 입력란에 직접 입력합니다.
+
+다른 관리자 PC에서 앱을 실행할 때는 암호화된
+`pi-keys/admin-private.pem`을 별도로 전송해 앱 폴더 아래의
+`pi-keys`에 둡니다. 이 폴더는 Git에서 제외됩니다. Windows 암호
+파일은 생성한 PC의 Windows 계정에서만 복호화됩니다. 원래 PC에서
+아래 명령으로 암호를 확인한 뒤, 대상 PC의 Qt 앱에서 **개인키 암호**
+입력란에 넣습니다. 개인키와 암호는 별도로 전달합니다.
+
+```powershell
+$secret = Import-Clixml -LiteralPath pi-keys/admin-private-password.clixml
+[System.Net.NetworkCredential]::new('', $secret).Password
+```
+
 ## Features
 
 ### Core Functionality

@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import FastAPI, HTTPException, status, Cookie, Request, File, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from fastapi.security import HTTPBasic
+from pi_api import router as pi_task_router
 import uvicorn
 from contextlib import asynccontextmanager
 import secrets
@@ -2396,6 +2397,7 @@ async def lifespan(app: FastAPI):
 
 # FastAPI app
 app = FastAPI(lifespan=lifespan)
+app.include_router(pi_task_router)
 
 
 def save_total_pl(yyyymmdd, total_pl):

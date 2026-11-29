@@ -14,3 +14,7 @@
 /stockinfos.json
 /stocknames.json
 /.idea/
+/.venv/
+__pycache__/
+/pi-*.sqlite3*
+/pi-keys/
