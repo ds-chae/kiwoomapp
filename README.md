@@ -38,6 +38,10 @@ python -c "import secrets; print(secrets.token_urlsafe(32)); print(secrets.token
 
 ### 서버 실행
 
+`autotr.py`는 시작할 때 작업 디렉터리의 `task.json`에서 아래 설정을 읽습니다.
+`task.json`을 만들고 최상위에 필요한 키를 추가한 뒤 값을 JSON 문자열로 지정합니다.
+실행 환경에 이미 설정된 변수는 우선 적용됩니다.
+
 | 환경 변수 | 값 |
 | --- | --- |
 | `PI_ADMIN_TOKEN` | 관리자 토큰 |

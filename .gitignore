@@ -5,6 +5,7 @@
 /venv/
 /auto_sell_enabled.json
 /env.json
+/task.json
 /interested_stocks.json
 /jango_data.json
 /last_gathering_time.json

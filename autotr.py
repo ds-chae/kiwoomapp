@@ -10,8 +10,6 @@ from urllib.parse import quote
 from datetime import datetime, timedelta, time, date
 from fn_kt00001 import get_yesu_list
 
-# load_dotenv is not required, as it is called in au1001
-# from dotenv import load_dotenv
 from au1001 import get_token, get_key_list, get_one_token, os_getenv, refresh_tokens
 import time as time_module
 import threading
@@ -2285,6 +2283,24 @@ def update_bun_charts_thread():
             time_module.sleep(0.1)
 
 
+def load_pi_environment():
+    try:
+        with open("task.json", encoding="utf-8") as config_file:
+            config = json.load(config_file)
+    except FileNotFoundError:
+        return
+    if not isinstance(config, dict):
+        raise ValueError("task.json must contain a JSON object")
+
+    for name in ("PI_ADMIN_TOKEN", "PI_DEVICE_TOKEN", "PI_DEVICE_ID", "PI_PUBLIC_KEY", "PI_TASK_DB"):
+        if name in os.environ or name not in config:
+            continue
+        value = config[name]
+        if not isinstance(value, str):
+            raise ValueError(f"{name} in task.json must be a string")
+        os.environ[name] = value
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Lifespan event handler for startup and shutdown"""
@@ -2293,6 +2309,7 @@ async def lifespan(app: FastAPI):
     global now
 
     # Startup
+    load_pi_environment()
     print("Starting application...")
     # Initialize stored jango data - first try to load from file, then update
     log_print('', '000000', f'from lifespan calling set_new_day_true at {now}')
