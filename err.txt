@@ -1,6 +1,4 @@
-PI_ADMIN_TOKEN — 관리자용 토큰
-
-PI_DEVICE_TOKEN — Pi 클라이언트에 설정한 토큰
-PI_DEVICE_ID — 작업을 받을 Pi의 ID
-PI_PUBLIC_KEY — 서명된 작업 등록에 사용할 공개키 PEM 경로
-PI_TASK_DB — SQLite 파일 경로. 기본 경로를 쓰려면 생략해도 됩니다.
+root@ubuntu:/home/ubuntu# cat /etc/kiwoom-pi-chat.env
+PI_SERVER_URL=https://sojucoin.com
+PI_CHAT_DEVICE_TOKEN=5w--1XLZBTipefWBTBlxFN91gnlT9-pwUH9RMCMPrY0
+root@ubuntu:/home/ubuntu#

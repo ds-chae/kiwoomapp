@@ -18,7 +18,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from fastapi import FastAPI, HTTPException, status, Cookie, Request, File, UploadFile
 from fastapi.responses import HTMLResponse, RedirectResponse, JSONResponse, FileResponse
 from fastapi.security import HTTPBasic
-from pi_api import router as pi_task_router
+from pi_chat_api import create_chat_router, init_chat_db
+try:
+    from pi_api import router as pi_task_router
+except ModuleNotFoundError as exc:
+    if exc.name != "pi_api":
+        raise
+    pi_task_router = None
 import uvicorn
 from contextlib import asynccontextmanager
 import secrets
@@ -2292,7 +2298,8 @@ def load_pi_environment():
     if not isinstance(config, dict):
         raise ValueError("task.json must contain a JSON object")
 
-    for name in ("PI_ADMIN_TOKEN", "PI_DEVICE_TOKEN", "PI_DEVICE_ID", "PI_PUBLIC_KEY", "PI_TASK_DB"):
+    for name in ("PI_ADMIN_TOKEN", "PI_DEVICE_TOKEN", "PI_DEVICE_ID", "PI_PUBLIC_KEY",
+                 "PI_TASK_DB", "PI_CHAT_DEVICE_TOKEN", "PI_CHAT_DB"):
         if name in os.environ or name not in config:
             continue
         value = config[name]
@@ -2310,6 +2317,7 @@ async def lifespan(app: FastAPI):
 
     # Startup
     load_pi_environment()
+    init_chat_db()
     print("Starting application...")
     # Initialize stored jango data - first try to load from file, then update
     log_print('', '000000', f'from lifespan calling set_new_day_true at {now}')
@@ -2414,7 +2422,8 @@ async def lifespan(app: FastAPI):
 
 # FastAPI app
 app = FastAPI(lifespan=lifespan)
-app.include_router(pi_task_router)
+if pi_task_router is not None:
+    app.include_router(pi_task_router)
 
 
 def save_total_pl(yyyymmdd, total_pl):
@@ -2833,6 +2842,22 @@ async def root(token: str = Cookie(None, alias="stoken")):
     html_content = load_text_file('./autotr.html')
     html_content = html_content.replace('{IP_SUFFIX}', ip_suffix)
     return html_content
+
+
+def require_pi_chat_login(token: str | None = Cookie(None, alias="stoken")):
+    if not token or not verify_token(token):
+        raise HTTPException(status_code=401, detail="Login required")
+
+
+app.include_router(create_chat_router(require_pi_chat_login))
+
+
+@app.get("/stock/pi-chat", response_class=HTMLResponse)
+@app.get("/stock/pi-chat/", response_class=HTMLResponse)
+async def pi_chat_page(token: str | None = Cookie(None, alias="stoken")):
+    if not token or not verify_token(token):
+        return RedirectResponse(url="/stock/login?next=pi-chat", status_code=302)
+    return HTMLResponse(load_text_file('./pi_chat.html'), headers={"Cache-Control": "no-store"})
 
 
 @app.get("/images", response_class=HTMLResponse)

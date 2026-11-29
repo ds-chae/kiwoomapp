@@ -18,6 +18,7 @@
 /.venv/
 __pycache__/
 /pi-*.sqlite3*
+/piclient/pi-chat-state.sqlite3*
 /pi-keys/
 /admin_token.txt
 /dummy.txt

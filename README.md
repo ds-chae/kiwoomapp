@@ -2,6 +2,112 @@
 
 A comprehensive stock trading application using Kiwoom.com API with web-based interface for account management, order execution, and chart visualization.
 
+## Raspberry Pi 메시지
+
+서버의 `/stock/pi-chat`을 열거나 잔고 화면에서 **Pi 메시지**를 선택합니다.
+앱 계정으로 로그인하고 **서명 개인키**를 선택한 뒤,
+맨 위 입력줄에 메시지를 쓰고 **전송**을 누릅니다. 입력줄 아래에 최신
+메시지 50건과 각 메시지의 상태가 표시됩니다. Pi는 검증 결과와 함께
+받은 원문 앞에 수신 순번을 붙여 돌려줍니다. 예를 들어 첫 메시지가
+`안녕`이면 `응답: [1] 안녕`이 표시됩니다. 서명 검증이 실패해도 Pi는
+같은 형식으로 받은 내용을 돌려주고, 화면에 `인증 오류`를 함께 표시합니다.
+Pi는 2초 간격으로 서버에 접속합니다. 마지막 요청에서 3초가 지나면
+입력줄 위에 `Raspberry Pi 응답 없음`을 표시합니다. 1초는 연결 지연을
+감안한 여유이며, 열린 화면은 매초 상태를 확인합니다.
+
+### 메시지용 키
+
+관리자 PC에서 메시지 서명용 키 쌍을 생성합니다. 기존
+`chat-browser-private.pem`과 `chat-browser-public.pem`이 있으면 그대로 사용합니다.
+브라우저에서 읽는 개인키는 암호 입력이 필요 없는 PKCS#8 PEM 형식입니다.
+
+```bash
+umask 077
+mkdir -p pi-keys
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out pi-keys/chat-browser-private.pem
+openssl pkey -in pi-keys/chat-browser-private.pem -pubout -out pi-keys/chat-browser-public.pem
+```
+
+Pi에서 `ubuntu` 계정으로 키 디렉터리를 준비합니다.
+
+```bash
+install -d -m 700 /home/ubuntu/keys
+```
+
+`chat-browser-public.pem`을 Pi의 `/home/ubuntu/keys/`로 복사합니다.
+`chat-browser-private.pem`은 관리자 PC에서 계정 소유자만 읽을 수 있게
+보관합니다. 로그인 후 개인키를 브라우저에서 선택하고, 페이지를 새로
+열면 다시 선택합니다. HTTPS로 접속하세요.
+브라우저는 메시지 ID와 본문에 RSA-PSS/SHA-256 서명을 생성합니다.
+서버는 메시지 ID, 본문, Base64 서명을 받아 대기열에 저장합니다.
+Pi는 공개키로 서명을 검증하고, 검증 결과와 순번이 붙은 응답을 서버에
+돌려줍니다.
+
+서명 암호화 버전에서 업그레이드할 때는 서버와 Pi 클라이언트를 함께
+업데이트하고 열린 채팅 페이지를 새로고침합니다. 기존 응답 기록은
+유지되며, 암호화된 서명이 달린 대기 메시지는 `인증 오류`로 표시되므로
+다시 전송합니다. Pi에 이전 암호화 키를 설치했다면
+`chat-pi-private.pem`과 `chat-pi-public.pem`을 제거합니다.
+
+### 메시지 서버와 Pi 실행
+
+서버에서 `requirements.txt`의 의존성을 설치하고 `task.json` 또는
+환경 변수에 `PI_CHAT_DEVICE_TOKEN`을 설정합니다. 아래 명령으로 임의 토큰을
+생성해 서버와 Pi에 같은 값을 설정합니다.
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+`autotr.py`를 기존 방식대로 실행하고 HTTPS 프록시에서 `/stock/pi-chat`과
+`/stock/api/pi-chat` 하위 경로를 전달합니다. 대기열과 결과는
+`pi-chat.sqlite3`에 유지됩니다. 다른 경로를 쓰려면 서버의
+`PI_CHAT_DB`를 설정하고 해당 상위 디렉터리에 쓰기 권한을 부여합니다.
+
+Pi에 저장소의 `piclient/chat_client.py`를
+`/home/ubuntu/pi-message/chat_client.py`로 복사합니다.
+서비스는 시스템 Python의 `requests`와 `cryptography`를 사용합니다.
+Pi는 수신 순번을 `/home/ubuntu/pi-data/pi-chat-state.sqlite3`에 기록합니다.
+상위 디렉터리가 없으면 클라이언트가 생성합니다.
+재시작하거나 응답 전송을 재시도해도 같은 메시지 ID는 같은 번호를
+사용합니다. 다른 경로를 쓰려면 Pi의 `PI_CHAT_STATE_DB`에 지정합니다.
+이전 기본 경로(`/home/ubuntu/piclient/pi-chat-state.sqlite3`)에 DB가
+있으면 순번을 이어 쓰도록 서비스를 중지한 상태에서 기존 DB를 새 경로로
+옮긴 뒤 다시 시작합니다.
+순번 응답 기능을 적용할 때 서버와 Pi 클라이언트를 함께 업데이트합니다.
+기존 응답 기록은 이전 형식으로 표시됩니다.
+
+```bash
+sudo apt-get install python3-requests python3-cryptography
+```
+
+root 소유, 권한 `0600`으로 `/etc/kiwoom-pi-chat.env`를 만들어 아래 값을
+설정합니다. 서버가 사설 CA를 쓰는 경우에만 `PI_CA_BUNDLE`을 추가합니다.
+
+```ini
+PI_SERVER_URL=https://example.net
+PI_CHAT_DEVICE_TOKEN=<서버에 설정한 토큰>
+# PI_CA_BUNDLE=/home/ubuntu/keys/server-ca.pem
+```
+
+```bash
+sudo install -m 644 pi-message.service /etc/systemd/system/pi-message.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now pi-message.service
+sudo systemctl status --no-pager pi-message.service
+```
+
+Pi의 로컬 날짜를 기준으로 `/tmp/piyyyymmdd.log`에 폴링과 응답 전송
+결과를 기록합니다. 시작할 때와 실행 중 매분 로그를 확인하고, 최종 수정
+시각이 48시간 이상 지난 서비스 계정 소유 로그 파일을 삭제합니다.
+
+| API | 인증 | 동작 |
+| --- | --- | --- |
+| `GET /stock/api/pi-chat` | 로그인 세션 | 연결 상태와 최근 메시지 조회 |
+| `POST /stock/api/pi-chat` | 로그인 세션 | 메시지와 Base64 서명 등록 |
+| `POST /stock/api/pi-chat/next` | Pi Bearer 토큰 | 연결 시각 갱신 및 가장 오래된 대기 메시지 조회 |
+| `POST /stock/api/pi-chat/{id}/result` | Pi Bearer 토큰 | `outcome`과 `reply` 저장 및 대기열의 서명 제거. `reply` 형식은 `[수신 순번] 받은 메시지` |
+
 ## Raspberry Pi 작업 관리
 
 서버 한 인스턴스가 Raspberry Pi 한 대의 작업을 관리합니다. Pi는 사설 IP에서

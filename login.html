@@ -148,7 +148,8 @@
 						
 						// Redirect immediately - cookie is set server-side via Set-Cookie header
 						// Even if document.cookie appears empty, the cookie will be sent with the next request
-						window.location.replace('/stock');
+						const next = new URLSearchParams(window.location.search).get('next');
+						window.location.replace(next === 'pi-chat' ? '/stock/pi-chat' : '/stock');
 					} else {
 						errorDiv.textContent = result.message || 'Login failed';
 						errorDiv.classList.add('show');

@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="ko">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Raspberry Pi 메시지</title>
+    <style>
+        body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #182534; font: 1rem system-ui; }
+        form { display: flex; gap: .5rem; }
+        input, button { font: inherit; }
+        #message { flex: 1; min-width: 0; padding: .55rem; }
+        #device[data-offline] { color: #a01832; font-weight: 600; }
+        .key { display: block; margin: .75rem 0; }
+        #messages { padding: 0; list-style: none; }
+        li { margin: .75rem 0; padding: .75rem; background: #edf3f8; border-radius: .5rem; }
+        li div { white-space: pre-wrap; overflow-wrap: anywhere; }
+    </style>
+</head>
+<body>
+    <p id="device" role="status">Raspberry Pi 연결 확인 중</p>
+    <form id="chat">
+        <input id="message" aria-label="메시지" placeholder="메시지" maxlength="4000" required>
+        <button id="send" disabled>전송</button>
+    </form>
+    <p id="error" role="alert"></p>
+    <ol id="messages" aria-label="메시지와 응답"></ol>
+    <label class="key">서명 개인키 <input id="signing-key" type="file" accept=".pem"></label>
+    <a href="/stock/">잔고 화면</a>
+    <script>
+        const api = '/stock/api/pi-chat';
+        const device = document.querySelector('#device');
+        const form = document.querySelector('#chat');
+        const message = document.querySelector('#message');
+        const send = document.querySelector('#send');
+        const error = document.querySelector('#error');
+        const messages = document.querySelector('#messages');
+        let signingKey;
+        let sending = false;
+
+        function updateSend() {
+            send.disabled = sending || !signingKey;
+        }
+
+        function loadSigningKey() {
+            const input = document.querySelector('#signing-key');
+            input.addEventListener('change', async () => {
+                const file = input.files[0];
+                signingKey = undefined;
+                updateSend();
+                if (!file) return;
+                try {
+                    const pem = (await file.text()).trim();
+                    const body = pem.match(/^-----BEGIN PRIVATE KEY-----([\s\S]+)-----END PRIVATE KEY-----$/);
+                    if (!body) throw new Error('PEM');
+                    const der = Uint8Array.from(atob(body[1].replace(/\s/g, '')), char => char.charCodeAt(0));
+                    const key = await crypto.subtle.importKey('pkcs8', der, {name: 'RSA-PSS', hash: 'SHA-256'}, false, ['sign']);
+                    if (key.algorithm.modulusLength !== 2048) throw new Error('RSA length');
+                    if (input.files[0] === file) {
+                        signingKey = key;
+                        error.textContent = '';
+                    }
+                } catch {
+                    if (input.files[0] === file) error.textContent = '키를 읽을 수 없습니다. 2048비트 RSA 개인키 PEM 파일을 선택하세요.';
+                } finally {
+                    updateSend();
+                }
+            });
+        }
+
+        if (globalThis.crypto?.subtle) {
+            loadSigningKey();
+        } else {
+            error.textContent = '키를 사용하려면 HTTPS로 접속하세요.';
+        }
+
+        async function callApi(options) {
+            const response = await fetch(api, {cache: 'no-store', signal: AbortSignal.timeout(3000), ...options});
+            if (response.status === 401) location.replace('/stock/login?next=pi-chat');
+            if (!response.ok) throw new Error('HTTP ' + response.status);
+            return response.json();
+        }
+
+        function render(data) {
+            device.toggleAttribute('data-offline', !data.online);
+            device.textContent = data.online ? 'Raspberry Pi 연결됨' : 'Raspberry Pi 응답 없음';
+            messages.replaceChildren(...data.messages.map(item => {
+                const row = document.createElement('li');
+                const body = document.createElement('div');
+                const reply = document.createElement('div');
+                body.textContent = item.message;
+                if (item.outcome === 'signature_error') {
+                    reply.textContent = item.reply === null ? '인증 오류' : '인증 오류 · 응답: ' + item.reply;
+                } else if (item.outcome === 'verified') {
+                    reply.textContent = '응답: ' + (item.reply ?? item.message);
+                } else {
+                    reply.textContent = '응답 대기 중';
+                }
+                row.append(body, reply);
+                return row;
+            }));
+        }
+
+        let refreshing = false;
+        async function refresh() {
+            if (refreshing) return;
+            refreshing = true;
+            try {
+                render(await callApi());
+            } catch {
+                device.setAttribute('data-offline', '');
+                device.textContent = '서버 연결을 확인할 수 없습니다.';
+            } finally {
+                refreshing = false;
+            }
+        }
+
+        form.addEventListener('submit', async event => {
+            event.preventDefault();
+            if (send.disabled || !message.value.trim()) return;
+            const text = message.value;
+            sending = true;
+            updateSend();
+            error.textContent = '';
+            try {
+                const id = crypto.randomUUID();
+                const data = new TextEncoder().encode('kiwoom-pi-chat-v1\n' + id + '\n' + text);
+                const signature = await crypto.subtle.sign({name: 'RSA-PSS', saltLength: 32}, signingKey, data);
+                await callApi({
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({id, message: text, signature: btoa(String.fromCharCode(...new Uint8Array(signature)))}),
+                });
+                if (message.value === text) message.value = '';
+                await refresh();
+            } catch {
+                error.textContent = '전송을 확인하지 못했습니다. 메시지 목록을 확인하세요.';
+            } finally {
+                sending = false;
+                updateSend();
+            }
+        });
+
+        refresh();
+        setInterval(refresh, 1000);
+    </script>
+</body>
+</html>
