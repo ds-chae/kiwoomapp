@@ -19,6 +19,7 @@
 __pycache__/
 /pi-*.sqlite3*
 /pi-keys/
+/admin_token.txt
 /dummy.txt
 /31727942_appkey (1).txt
 /31727942_secretkey (1).txt
