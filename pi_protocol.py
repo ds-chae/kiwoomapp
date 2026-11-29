@@ -4,12 +4,13 @@ import base64
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Self
+from typing import Literal
 from uuid import UUID
 
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from typing_extensions import Self
 
 Operation = Literal["get_system_status", "restart_app", "sync_config"]
 

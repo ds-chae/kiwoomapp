@@ -4,5 +4,6 @@ psutil>=6
 pydantic>=2.9
 python-multipart>=0.0.18
 requests>=2.32.4
+# pi_protocol.py uses Self from typing_extensions for Python 3.10 compatibility.
 typing-extensions>=4.12.2
 uvicorn>=0.30
