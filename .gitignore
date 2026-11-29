@@ -20,3 +20,10 @@ __pycache__/
 /pi-*.sqlite3*
 /pi-keys/
 /dummy.txt
+/31727942_appkey (1).txt
+/31727942_secretkey (1).txt
+/50299136_appkey.txt
+/50299136_secretkey.txt
+/50300130_appkey (1).txt
+/50300130_secretkey (1).txt
+/.env
