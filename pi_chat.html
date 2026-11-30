@@ -31,6 +31,9 @@
         .actions { display: flex; gap: .3rem; }
         .actions button { flex: 1; padding-inline: .3rem; font-size: .875rem; }
         #gpio-status { max-width: 48rem; margin: .6rem auto; color: #43596b; font-size: .875rem; }
+        .delay { max-width: 48rem; margin: .8rem auto; align-items: center; flex-wrap: wrap; }
+        .delay output { color: #43596b; }
+        .delay input { width: 8rem; padding: .45rem; border: 1px solid #b7c8d4; border-radius: .35rem; }
         #error { color: #a01832; }
         #message { flex: 1; min-width: 0; padding: .55rem; }
         #device[data-offline] { color: #a01832; font-weight: 600; }
@@ -61,6 +64,12 @@
                 <figcaption id="image-time" hidden></figcaption>
             </figure>
             <div id="ports" class="ports" aria-label="GPIO 포트"></div>
+            <form id="delay-form" class="delay">
+                <label for="delay-input">Toggle 지연 (ms)</label>
+                <input id="delay-input" inputmode="numeric" pattern="[0-9]+" maxlength="13" required>
+                <button id="set-delay" type="submit" disabled>설정</button>
+                <span>현재 <output id="current-delay" for="delay-input">미수신</output></span>
+            </form>
             <p id="gpio-status"></p>
         </section>
         <section id="messages-view" aria-label="메시지 보기" hidden>
@@ -89,9 +98,12 @@
         const imagePlaceholder = document.querySelector('#image-placeholder');
         const imageTime = document.querySelector('#image-time');
         const gpioStatus = document.querySelector('#gpio-status');
+        const delayForm = document.querySelector('#delay-form');
+        const delayInput = document.querySelector('#delay-input');
+        const currentDelay = document.querySelector('#current-delay');
         const portList = document.querySelector('#ports');
         const outputs = new Map();
-        const controls = [send];
+        const controls = [send, document.querySelector('#set-delay')];
         let signingKey;
         let sending = false;
         let imageId = null;
@@ -193,6 +205,8 @@
                 output.textContent = value === undefined ? '미수신' : value ? 'ON' : 'OFF';
                 output.toggleAttribute('data-on', value === true);
             }
+            const delay = data.gpio?.delay_ms;
+            currentDelay.textContent = delay == null ? '미수신' : `${delay} ms`;
             gpioStatus.textContent = data.gpio
                 ? `${data.online ? 'GPIO 확인' : '마지막 GPIO 상태'} · ${new Date(data.gpio.observed_at * 1000).toLocaleString('ko-KR')}`
                 : 'GPIO 상태를 아직 받지 못했습니다.';
@@ -276,6 +290,11 @@
         form.addEventListener('submit', event => {
             event.preventDefault();
             sendMessage(message.value, true);
+        });
+
+        delayForm.addEventListener('submit', event => {
+            event.preventDefault();
+            if (delayForm.reportValidity()) sendMessage(`cmd:${delayInput.value}delay`);
         });
 
         function selectView() {

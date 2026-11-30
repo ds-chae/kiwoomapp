@@ -26,6 +26,7 @@ class Message(BaseModel):
 class GPIOState(BaseModel):
     observed_at: float = Field(gt=0, allow_inf_nan=False)
     ports: dict[str, StrictBool]
+    delay_ms: int | None = Field(default=None, strict=True, ge=0)
 
     @field_validator("ports")
     @classmethod

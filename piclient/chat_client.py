@@ -107,8 +107,10 @@ class GPIOController:
             digits = value.lstrip("0") or "0"
             if len(digits) > len(str(MAX_GPIO_DELAY_MS)) or int(digits) > MAX_GPIO_DELAY_MS:
                 return "GPIO error: invalid delay"
-            self.delay_ms = int(digits)
-            return f"GPIO delay {self.delay_ms} ms"
+            milliseconds = int(digits)
+            with self.lock:
+                self.delay_ms = milliseconds
+            return f"GPIO delay {milliseconds} ms"
 
         port = GPIO_PORT_NAMES.get(value)
         if port is None:
@@ -143,7 +145,7 @@ class GPIOController:
     def snapshot(self):
         with self.lock:
             ports = {str(port): bool(self.gpio.input(port)) for port in GPIO_PORTS}
-            return {"observed_at": time.time(), "ports": ports}
+            return {"observed_at": time.time(), "ports": ports, "delay_ms": self.delay_ms}
 
     def state_headers(self):
         return {"X-Pi-GPIO": json.dumps(self.snapshot(), separators=(",", ":"))}
