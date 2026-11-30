@@ -10,18 +10,31 @@
         #delete { color: #9b1231; }
         #gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem; }
         figure { margin: 0; padding: .75rem; background: #edf3f8; border-radius: .5rem; }
-        img { width: 100%; aspect-ratio: 4 / 3; object-fit: contain; display: block; background: #182534; }
+        .preview { display: block; width: 100%; padding: 0; border: 0; background: #182534; cursor: zoom-in; }
+        .preview img { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; display: block; }
+        dialog { max-width: calc(100vw - 2rem); max-height: calc(100dvh - 2rem); box-sizing: border-box; padding: .75rem; border: 0; border-radius: .6rem; }
+        dialog::backdrop { background: rgb(14 25 36 / .8); }
+        dialog header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: .6rem; }
+        .original { overflow: auto; max-height: calc(100dvh - 7rem); }
+        .original img { display: block; max-width: none; }
         figcaption { padding-top: .5rem; }
     </style>
 </head>
 <body>
-    <nav><a href="/stock/">잔고 화면</a> · <a href="/stock/pi-chat">Pi 메시지</a></nav>
+    <nav><a href="/stock/pi-chat">제어 화면</a> · <a href="/stock/pi-chat#messages-view">메시지 보기</a></nav>
     <h1>Pi 카메라</h1>
     <button id="refresh" type="button">새로고침</button>
     <button id="delete" type="button">전체 삭제</button>
     <p id="status" role="status"></p>
     <main id="gallery" aria-label="최근 카메라 이미지"></main>
     <p><button id="more" type="button" hidden>이전 이미지 더 보기</button></p>
+    <dialog id="image-dialog" aria-labelledby="original-title">
+        <header>
+            <strong id="original-title">카메라 원본 이미지</strong>
+            <form method="dialog"><button>닫기</button></form>
+        </header>
+        <div class="original"><img id="original-image" alt="Pi 카메라 원본 이미지"></div>
+    </dialog>
     <script>
         const api = '/stock/api/pi-chat/images';
         const gallery = document.querySelector('#gallery');
@@ -29,7 +42,11 @@
         const refresh = document.querySelector('#refresh');
         const remove = document.querySelector('#delete');
         const more = document.querySelector('#more');
+        const imageDialog = document.querySelector('#image-dialog');
+        const originalImage = document.querySelector('#original-image');
         let before = null;
+
+        imageDialog.addEventListener('close', () => originalImage.removeAttribute('src'));
 
         async function request(url, method = 'GET') {
             const response = await fetch(url, {method, cache: 'no-store', signal: AbortSignal.timeout(10000)});
@@ -52,13 +69,23 @@
                 const {images, next_before} = await (await request(api + query)).json();
                 const items = images.map(item => {
                     const figure = document.createElement('figure');
+                    const preview = document.createElement('button');
                     const picture = document.createElement('img');
                     const caption = document.createElement('figcaption');
-                    picture.src = api + '/' + item.id;
-                    picture.alt = 'Pi 카메라 이미지';
-                    picture.loading = 'lazy';
                     caption.textContent = new Date(item.uploaded_at * 1000).toLocaleString('ko-KR');
-                    figure.append(picture, caption);
+                    const src = api + '/' + item.id;
+                    picture.src = src;
+                    picture.alt = '';
+                    picture.loading = 'lazy';
+                    preview.type = 'button';
+                    preview.className = 'preview';
+                    preview.setAttribute('aria-label', caption.textContent + ' 원본 이미지 보기');
+                    preview.addEventListener('click', () => {
+                        originalImage.src = src;
+                        imageDialog.showModal();
+                    });
+                    preview.append(picture);
+                    figure.append(preview, caption);
                     return figure;
                 });
                 if (append) gallery.append(...items);

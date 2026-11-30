@@ -78,7 +78,11 @@ Pi는 수신 순번을 `/home/ubuntu/pi-data/pi-chat-state.sqlite3`에 기록합
 기존 응답 기록은 이전 형식으로 표시됩니다.
 
 ```bash
-sudo apt-get install python3-requests python3-cryptography fswebcam
+sudo apt-get install python3-requests python3-cryptography python3-rpi.gpio fswebcam
+sudo groupadd -f --system gpio
+sudo install -m 644 piclient/99-pi-message-gpio.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules
+sudo udevadm trigger --sysname-match=gpiomem
 ```
 
 root 소유, 권한 `0600`으로 `/etc/kiwoom-pi-chat.env`를 만들어 아래 값을
@@ -97,6 +101,19 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now pi-message.service
 sudo systemctl status --no-pager pi-message.service
 ```
+
+서명이 검증된 메시지는 BCM GPIO 20, 21, 23, 24를 제어할 수 있습니다.
+시작 시 네 핀 모두 LOW입니다. `cmd:20on`은 HIGH, `cmd:20off`는 LOW로
+설정합니다. `cmd:20toggle`은 HIGH로 설정한 뒤 지정된 시간이 지나면
+LOW로 돌아옵니다. 기본 펄스는 200ms이며, `cmd:500delay`는 이후 펄스를
+500ms로 설정합니다. `cmd:<20>on`, `cmd:<500>delay`처럼 값을 꺾쇠로
+감싸도 됩니다.
+
+`/stock/pi-chat`에서 최신 카메라 이미지와 GPIO 상태를 확인하고 버튼으로
+명령을 보낼 수 있습니다. 버튼을 사용하려면 브라우저에서 서명 개인키를
+선택합니다. 메시지 기록과 원본 이미지 갤러리는 이 화면에서 열 수 있습니다.
+Pi는 카메라 업로드와 폴링에 네 포트의 상태를 포함하고, 검증된 GPIO 명령의
+처리 결과에도 현재 상태를 함께 보냅니다.
 
 Pi의 로컬 날짜를 기준으로 `/tmp/piyyyymmdd.log`에 폴링과 응답 전송
 결과를 기록합니다. 시작할 때와 실행 중 매분 로그를 확인하고, 최종 수정

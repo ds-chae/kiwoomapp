@@ -3,11 +3,35 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>Raspberry Pi 메시지</title>
+    <title>Raspberry Pi</title>
     <style>
-        body { max-width: 48rem; margin: 2rem auto; padding: 0 1rem; color: #182534; font: 1rem system-ui; }
+        body { max-width: 58rem; margin: 2rem auto; padding: 0 1rem; color: #182534; background: #f8fafc; font: 1rem system-ui; }
+        [hidden] { display: none !important; }
+        header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 1rem; }
+        h1 { margin: 0; font-size: 1.6rem; }
+        nav { display: flex; flex-wrap: wrap; gap: 1rem; }
+        nav a { color: #245274; text-underline-offset: .2em; }
+        nav a[aria-current] { color: #182534; font-weight: 700; }
         form { display: flex; gap: .5rem; }
         input, button { font: inherit; }
+        button { padding: .45rem .65rem; border: 1px solid #b7c8d4; border-radius: .35rem; background: white; color: #182534; }
+        button:enabled { cursor: pointer; }
+        button:disabled { opacity: .55; }
+        :focus-visible { outline: 2px solid #206b91; outline-offset: 2px; }
+        .camera { max-width: 48rem; margin: 0 auto 1rem; }
+        .frame { display: grid; place-items: center; aspect-ratio: 16 / 9; background: #172635; color: #dce8ef; border-radius: .65rem; overflow: hidden; }
+        .frame img { grid-area: 1 / 1; display: block; width: 100%; height: 100%; object-fit: contain; }
+        .frame p { grid-area: 1 / 1; margin: 0; padding: 1rem; text-align: center; }
+        figcaption { margin-top: .4rem; color: #43596b; font-size: .875rem; }
+        .ports { max-width: 48rem; margin: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr)); gap: .6rem; }
+        .port { padding: .75rem; border: 1px solid #d9e4ec; border-radius: .55rem; background: #fff; }
+        .port-head { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-bottom: .6rem; }
+        .port output { color: #43596b; font-size: .85rem; }
+        .port output[data-on] { color: #136344; font-weight: 700; }
+        .actions { display: flex; gap: .3rem; }
+        .actions button { flex: 1; padding-inline: .3rem; font-size: .875rem; }
+        #gpio-status { max-width: 48rem; margin: .6rem auto; color: #43596b; font-size: .875rem; }
+        #error { color: #a01832; }
         #message { flex: 1; min-width: 0; padding: .55rem; }
         #device[data-offline] { color: #a01832; font-weight: 600; }
         .key { display: block; margin: .75rem 0; }
@@ -17,16 +41,39 @@
     </style>
 </head>
 <body>
+    <header>
+        <h1>Raspberry Pi</h1>
+        <nav aria-label="화면 선택">
+            <a id="dashboard-link" href="#dashboard" aria-current="page">제어 화면</a>
+            <a id="messages-link" href="#messages-view">메시지 보기</a>
+            <a href="/stock/pi-camera">이미지 보기</a>
+            <a href="/stock/">잔고 화면</a>
+        </nav>
+    </header>
     <p id="device" role="status">Raspberry Pi 연결 확인 중</p>
-    <form id="chat">
-        <input id="message" aria-label="메시지" placeholder="메시지" maxlength="4000" required>
-        <button id="send" disabled>전송</button>
-    </form>
-    <p id="error" role="alert"></p>
-    <ol id="messages" aria-label="메시지와 응답"></ol>
-    <label class="key">서명 개인키 <input id="signing-key" type="file" accept=".pem"></label>
-    <a href="/stock/">잔고 화면</a>
-    <a href="/stock/pi-camera">Pi 카메라</a>
+    <main>
+        <section id="dashboard" aria-label="카메라 및 GPIO 제어">
+            <figure class="camera">
+                <div class="frame">
+                    <p id="image-placeholder">저장된 이미지가 없습니다.</p>
+                    <img id="latest-image" alt="최근 Pi 카메라 이미지" hidden>
+                </div>
+                <figcaption id="image-time" hidden></figcaption>
+            </figure>
+            <div id="ports" class="ports" aria-label="GPIO 포트"></div>
+            <p id="gpio-status"></p>
+        </section>
+        <section id="messages-view" aria-label="메시지 보기" hidden>
+            <form id="chat">
+                <input id="message" aria-label="메시지" placeholder="메시지" maxlength="4000" required>
+                <button id="send" disabled>전송</button>
+            </form>
+            <ol id="messages" aria-label="메시지와 응답"></ol>
+        </section>
+        <label class="key">서명 개인키 <input id="signing-key" type="file" accept=".pem"></label>
+        <p id="error" role="alert"></p>
+        <p id="sent" role="status"></p>
+    </main>
     <script>
         const api = '/stock/api/pi-chat';
         const device = document.querySelector('#device');
@@ -34,12 +81,51 @@
         const message = document.querySelector('#message');
         const send = document.querySelector('#send');
         const error = document.querySelector('#error');
+        const sent = document.querySelector('#sent');
         const messages = document.querySelector('#messages');
+        const dashboard = document.querySelector('#dashboard');
+        const messagesView = document.querySelector('#messages-view');
+        const latestImage = document.querySelector('#latest-image');
+        const imagePlaceholder = document.querySelector('#image-placeholder');
+        const imageTime = document.querySelector('#image-time');
+        const gpioStatus = document.querySelector('#gpio-status');
+        const portList = document.querySelector('#ports');
+        const outputs = new Map();
+        const controls = [send];
         let signingKey;
         let sending = false;
+        let imageId = null;
+
+        for (const port of [20, 21, 23, 24]) {
+            const card = document.createElement('section');
+            card.className = 'port';
+            card.setAttribute('aria-label', `GPIO ${port}`);
+            const heading = document.createElement('div');
+            heading.className = 'port-head';
+            const title = document.createElement('strong');
+            title.textContent = `GPIO ${port}`;
+            const state = document.createElement('output');
+            state.textContent = '확인 중';
+            outputs.set(port, state);
+            heading.append(title, state);
+            const actions = document.createElement('div');
+            actions.className = 'actions';
+            for (const [action, label] of [['on', 'ON'], ['off', 'OFF'], ['toggle', 'Toggle']]) {
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.textContent = label;
+                button.setAttribute('aria-label', `GPIO ${port} ${label}`);
+                button.disabled = true;
+                button.addEventListener('click', () => sendMessage(`cmd:${port}${action}`));
+                controls.push(button);
+                actions.append(button);
+            }
+            card.append(heading, actions);
+            portList.append(card);
+        }
 
         function updateSend() {
-            send.disabled = sending || !signingKey;
+            for (const button of controls) button.disabled = sending || !signingKey;
         }
 
         function loadSigningKey() {
@@ -74,16 +160,56 @@
             error.textContent = '키를 사용하려면 HTTPS로 접속하세요.';
         }
 
-        async function callApi(options) {
-            const response = await fetch(api, {cache: 'no-store', signal: AbortSignal.timeout(3000), ...options});
+        async function callApi(options, path = '') {
+            const response = await fetch(api + path, {cache: 'no-store', signal: AbortSignal.timeout(3000), ...options});
             if (response.status === 401) location.replace('/stock/login?next=pi-chat');
             if (!response.ok) throw new Error('HTTP ' + response.status);
             return response.json();
         }
 
-        function render(data) {
+        function renderConnection(data) {
             device.toggleAttribute('data-offline', !data.online);
             device.textContent = data.online ? 'Raspberry Pi 연결됨' : 'Raspberry Pi 응답 없음';
+        }
+
+        function renderDashboard(data) {
+            const id = data.image?.id ?? null;
+            if (id !== imageId) {
+                imageId = id;
+                if (id === null) {
+                    latestImage.hidden = true;
+                    latestImage.removeAttribute('src');
+                    imagePlaceholder.hidden = false;
+                } else {
+                    if (latestImage.hidden) imagePlaceholder.textContent = '이미지를 불러오는 중입니다.';
+                    latestImage.src = api + '/images/' + id;
+                }
+            }
+            if (id === null) imagePlaceholder.textContent = '저장된 이미지가 없습니다.';
+            imageTime.hidden = id === null;
+            if (data.image) imageTime.textContent = new Date(data.image.uploaded_at * 1000).toLocaleString('ko-KR');
+            for (const [port, output] of outputs) {
+                const value = data.gpio?.ports[String(port)];
+                output.textContent = value === undefined ? '미수신' : value ? 'ON' : 'OFF';
+                output.toggleAttribute('data-on', value === true);
+            }
+            gpioStatus.textContent = data.gpio
+                ? `${data.online ? 'GPIO 확인' : '마지막 GPIO 상태'} · ${new Date(data.gpio.observed_at * 1000).toLocaleString('ko-KR')}`
+                : 'GPIO 상태를 아직 받지 못했습니다.';
+        }
+
+        latestImage.addEventListener('load', () => {
+            latestImage.hidden = false;
+            imagePlaceholder.hidden = true;
+        });
+        latestImage.addEventListener('error', () => {
+            imageId = null;
+            latestImage.hidden = true;
+            imagePlaceholder.hidden = false;
+            imagePlaceholder.textContent = '이미지를 불러오지 못했습니다.';
+        });
+
+        function renderMessages(data) {
             messages.replaceChildren(...data.messages.map(item => {
                 const row = document.createElement('li');
                 const body = document.createElement('div');
@@ -106,7 +232,13 @@
             if (refreshing) return;
             refreshing = true;
             try {
-                render(await callApi());
+                const showMessages = !messagesView.hidden;
+                const data = await callApi(undefined, showMessages ? '' : '/dashboard');
+                if (showMessages === !messagesView.hidden) {
+                    renderConnection(data);
+                    if (showMessages) renderMessages(data);
+                    else renderDashboard(data);
+                }
             } catch {
                 device.setAttribute('data-offline', '');
                 device.textContent = '서버 연결을 확인할 수 없습니다.';
@@ -115,13 +247,12 @@
             }
         }
 
-        form.addEventListener('submit', async event => {
-            event.preventDefault();
-            if (send.disabled || !message.value.trim()) return;
-            const text = message.value;
+        async function sendMessage(text, fromForm = false) {
+            if (sending || !signingKey || !text.trim()) return;
             sending = true;
             updateSend();
             error.textContent = '';
+            sent.textContent = '';
             try {
                 const id = crypto.randomUUID();
                 const data = new TextEncoder().encode('kiwoom-pi-chat-v1\n' + id + '\n' + text);
@@ -131,7 +262,8 @@
                     headers: {'Content-Type': 'application/json'},
                     body: JSON.stringify({id, message: text, signature: btoa(String.fromCharCode(...new Uint8Array(signature)))}),
                 });
-                if (message.value === text) message.value = '';
+                if (fromForm && message.value === text) message.value = '';
+                sent.textContent = '전송 대기열에 추가했습니다.';
                 await refresh();
             } catch {
                 error.textContent = '전송을 확인하지 못했습니다. 메시지 목록을 확인하세요.';
@@ -139,9 +271,27 @@
                 sending = false;
                 updateSend();
             }
+        }
+
+        form.addEventListener('submit', event => {
+            event.preventDefault();
+            sendMessage(message.value, true);
         });
 
-        refresh();
+        function selectView() {
+            const showMessages = location.hash === '#messages-view';
+            dashboard.hidden = showMessages;
+            messagesView.hidden = !showMessages;
+            const active = document.querySelector(showMessages ? '#messages-link' : '#dashboard-link');
+            const inactive = document.querySelector(showMessages ? '#dashboard-link' : '#messages-link');
+            active.setAttribute('aria-current', 'page');
+            inactive.removeAttribute('aria-current');
+            sent.textContent = '';
+            refresh();
+        }
+
+        window.addEventListener('hashchange', selectView);
+        selectView();
         setInterval(refresh, 1000);
     </script>
 </body>

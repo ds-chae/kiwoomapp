@@ -5,7 +5,7 @@ After=network-online.target
 
 [Service]
 User=ubuntu
-SupplementaryGroups=video
+SupplementaryGroups=video gpio
 WorkingDirectory=/home/ubuntu/pi-message
 EnvironmentFile=/etc/kiwoom-pi-chat.env
 ExecStart=/usr/bin/python3 /home/ubuntu/pi-message/chat_client.py

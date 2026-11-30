@@ -1,9 +1,11 @@
 """Poll the chat server and verify browser signatures on the Raspberry Pi."""
 
 import base64
+import json
 import logging
 import os
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -29,6 +31,10 @@ CONTEXT = "kiwoom-pi-chat-v1\n"
 LOG_DIR = Path("/tmp")
 LOG_NAME = re.compile(r"pi[0-9]{8}\.log")
 LOG_RETENTION_SECONDS = 48 * 60 * 60
+GPIO_PORTS = (20, 21, 23, 24)
+GPIO_PORT_NAMES = {str(port): port for port in GPIO_PORTS}
+GPIO_COMMAND = re.compile(r"cmd:(?:<([0-9]+)>|([0-9]+))(on|off|toggle|delay)")
+MAX_GPIO_DELAY_MS = int(threading.TIMEOUT_MAX * 1000)
 logger = logging.getLogger("pi-message")
 
 
@@ -80,7 +86,96 @@ def receive_number(db, message_id):
         return db.execute("SELECT seq FROM received WHERE id = ?", (message_id,)).fetchone()[0]
 
 
-def upload_camera_images(api_url, token):
+class GPIOController:
+    def __init__(self):
+        from RPi import GPIO
+
+        self.gpio = GPIO
+        self.delay_ms = 200
+        self.lock = threading.Lock()
+        self.pulses = {}
+        GPIO.setmode(GPIO.BCM)
+        GPIO.setup(GPIO_PORTS, GPIO.OUT, initial=GPIO.LOW)
+
+    def execute(self, message):
+        match = GPIO_COMMAND.fullmatch(message)
+        if not match:
+            return "GPIO error: invalid command"
+        bracketed_value, plain_value, action = match.groups()
+        value = bracketed_value or plain_value
+        if action == "delay":
+            digits = value.lstrip("0") or "0"
+            if len(digits) > len(str(MAX_GPIO_DELAY_MS)) or int(digits) > MAX_GPIO_DELAY_MS:
+                return "GPIO error: invalid delay"
+            self.delay_ms = int(digits)
+            return f"GPIO delay {self.delay_ms} ms"
+
+        port = GPIO_PORT_NAMES.get(value)
+        if port is None:
+            return "GPIO error: invalid port"
+        with self.lock:
+            self.gpio.output(port, self.gpio.LOW if action == "off" else self.gpio.HIGH)
+            previous = self.pulses.pop(port, None)
+            if previous is not None:
+                previous.cancel()
+            if action == "toggle":
+                pulse = threading.Timer(self.delay_ms / 1000, self.finish_pulse, args=(port,))
+                pulse.daemon = True
+                self.pulses[port] = pulse
+                try:
+                    pulse.start()
+                except RuntimeError:
+                    del self.pulses[port]
+                    self.gpio.output(port, self.gpio.LOW)
+                    raise
+        return f"GPIO {port} {action}"
+
+    def finish_pulse(self, port):
+        with self.lock:
+            if self.pulses.get(port) is threading.current_thread():
+                try:
+                    self.gpio.output(port, self.gpio.LOW)
+                except (OSError, RuntimeError):
+                    logger.exception("Failed to end GPIO %d pulse", port)
+                finally:
+                    del self.pulses[port]
+
+    def snapshot(self):
+        with self.lock:
+            ports = {str(port): bool(self.gpio.input(port)) for port in GPIO_PORTS}
+            return {"observed_at": time.time(), "ports": ports}
+
+    def state_headers(self):
+        return {"X-Pi-GPIO": json.dumps(self.snapshot(), separators=(",", ":"))}
+
+    def close(self):
+        with self.lock:
+            for pulse in self.pulses.values():
+                pulse.cancel()
+            self.pulses.clear()
+            self.gpio.output(GPIO_PORTS, self.gpio.LOW)
+
+
+def gpio_reply(db, gpio, message_id, message):
+    with db:
+        # Claim before changing hardware so a retried message cannot repeat a pulse.
+        claimed = db.execute(
+            "INSERT OR IGNORE INTO gpio_commands (id, reply) VALUES (?, ?)",
+            (message_id, "GPIO error: command interrupted"),
+        ).rowcount
+        if not claimed:
+            return db.execute("SELECT reply FROM gpio_commands WHERE id = ?", (message_id,)).fetchone()[0]
+    try:
+        reply = gpio.execute(message)
+    except (OSError, RuntimeError):
+        logger.exception("GPIO command failed")
+        reply = "GPIO error: hardware operation failed"
+    with db:
+        db.execute("UPDATE gpio_commands SET reply = ? WHERE id = ?", (reply, message_id))
+    return reply
+
+
+def upload_camera_images(api_url, token, gpio):
     device = os.getenv("PI_CAMERA_DEVICE", "/dev/video0")
     with tempfile.TemporaryDirectory(prefix="pi-camera-") as directory, requests.Session() as session:
         image_path = Path(directory) / "frame.jpg"
@@ -90,18 +185,21 @@ def upload_camera_images(api_url, token):
             started = time.monotonic()
             try:
                 capture = subprocess.run(
-                    ["fswebcam", "-q", "-d", device, "-p", "YUYV", "-r", "320x240",
-                     "--no-banner", str(image_path)],
+                    ["fswebcam", "-q", "-d", device, "-p", "MJPEG", "-r", "1280x720",
+                     "--fps", "30", "--no-banner", str(image_path)],
                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=2,
                 )
                 if capture.returncode != 0:
                     logger.warning("Camera capture failed: %s", capture.stderr.decode("utf-8", "replace").strip())
                 else:
                     with image_path.open("rb") as image:
-                        response = session.post(f"{api_url}/images", data=image, timeout=2, allow_redirects=False)
+                        response = session.post(
+                            f"{api_url}/images", data=image, headers=gpio.state_headers(),
+                            timeout=2, allow_redirects=False,
+                        )
                     logger.log(logging.INFO if response.status_code == 204 else logging.WARNING,
                                "Camera upload HTTP %s", response.status_code)
-            except (OSError, subprocess.TimeoutExpired, requests.RequestException) as exc:
+            except (OSError, RuntimeError, subprocess.TimeoutExpired, requests.RequestException) as exc:
                 logger.warning("Camera request failed (%s): %s", type(exc).__name__, exc)
             time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
 
@@ -122,17 +220,19 @@ def run():
 
     state_path = Path(os.getenv("PI_CHAT_STATE_DB", str(DEFAULT_STATE_DB)))
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(state_path))) as db, requests.Session() as session:
+    with closing(GPIOController()) as gpio, \
+            closing(sqlite3.connect(str(state_path))) as db, requests.Session() as session:
         db.execute("""
             CREATE TABLE IF NOT EXISTS received (
                 seq INTEGER PRIMARY KEY,
                 id TEXT UNIQUE NOT NULL
             )
         """)
+        db.execute("CREATE TABLE IF NOT EXISTS gpio_commands (id TEXT PRIMARY KEY, reply TEXT NOT NULL)")
         session.verify = os.getenv("PI_CA_BUNDLE") or True
         token = os.environ["PI_CHAT_DEVICE_TOKEN"]
         session.headers["Authorization"] = "Bearer " + token
-        threading.Thread(target=upload_camera_images, args=(api_url, token),
+        threading.Thread(target=upload_camera_images, args=(api_url, token, gpio),
                          name="pi-camera", daemon=True).start()
         next_cleanup = 0
         logger.info("Pi message client started")
@@ -142,25 +242,34 @@ def run():
                 prune_logs()
                 next_cleanup = started + 60
             try:
-                response = session.post(f"{api_url}/next", timeout=2, allow_redirects=False)
+                response = session.post(
+                    f"{api_url}/next", headers=gpio.state_headers(), timeout=2, allow_redirects=False,
+                )
                 logger.info("Poll HTTP %s", response.status_code)
                 if response.status_code == 200:
                     item = response.json()
                     message_id = str(UUID(item["id"]))
                     number = receive_number(db, message_id)
+                    outcome = verify_message(item, signing_key)
+                    message = item["message"]
+                    payload = {"outcome": outcome, "reply": f"[{number}] {message}"}
+                    if outcome == "verified" and message.startswith("cmd:"):
+                        reply = gpio_reply(db, gpio, message_id, message)
+                        payload.update(reply=f"[{number}] {reply}", gpio=gpio.snapshot())
                     result = session.post(
                         f"{api_url}/{message_id}/result",
-                        json={
-                            "outcome": verify_message(item, signing_key),
-                            "reply": f"[{number}] {item['message']}",
-                        },
+                        json=payload,
                         timeout=2, allow_redirects=False,
                     )
                     logger.log(logging.INFO if result.status_code == 204 else logging.WARNING,
                                "Result [%d] HTTP %s", number, result.status_code)
-            except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+            except (requests.RequestException, OSError, RuntimeError, ValueError, KeyError, TypeError) as exc:
                 logger.warning("Pi chat request failed (%s)", type(exc).__name__)
             time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
+
+
+def stop_service(signum, frame):
+    raise SystemExit(0)
 
 
 if __name__ == "__main__":
@@ -168,6 +277,7 @@ if __name__ == "__main__":
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
+    signal.signal(signal.SIGTERM, stop_service)
     try:
         run()
     except Exception:
