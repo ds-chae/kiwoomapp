@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 POLL_INTERVAL = 2
+CAMERA_STALL_SECONDS = 12
 KEY_DIRECTORY = Path("/home/ubuntu/keys")
 DEFAULT_STATE_DB = Path("/home/ubuntu/pi-data/pi-chat-state.sqlite3")
 CONTEXT = "kiwoom-pi-chat-v1\n"
@@ -95,7 +96,7 @@ class GPIOController:
         self.lock = threading.Lock()
         self.pulses = {}
         GPIO.setmode(GPIO.BCM)
-        GPIO.setup(GPIO_PORTS, GPIO.OUT, initial=GPIO.LOW)
+        GPIO.setup(GPIO_PORTS, GPIO.OUT, initial=GPIO.HIGH)
 
     def execute(self, message):
         match = GPIO_COMMAND.fullmatch(message)
@@ -116,7 +117,7 @@ class GPIOController:
         if port is None:
             return "GPIO error: invalid port"
         with self.lock:
-            self.gpio.output(port, self.gpio.LOW if action == "off" else self.gpio.HIGH)
+            self.gpio.output(port, self.gpio.HIGH if action == "on" else self.gpio.LOW)
             previous = self.pulses.pop(port, None)
             if previous is not None:
                 previous.cancel()
@@ -128,7 +129,7 @@ class GPIOController:
                     pulse.start()
                 except RuntimeError:
                     del self.pulses[port]
-                    self.gpio.output(port, self.gpio.LOW)
+                    self.gpio.output(port, self.gpio.HIGH)
                     raise
         return f"GPIO {port} {action}"
 
@@ -136,7 +137,7 @@ class GPIOController:
         with self.lock:
             if self.pulses.get(port) is threading.current_thread():
                 try:
-                    self.gpio.output(port, self.gpio.LOW)
+                    self.gpio.output(port, self.gpio.HIGH)
                 except (OSError, RuntimeError):
                     logger.exception("Failed to end GPIO %d pulse", port)
                 finally:
@@ -184,26 +185,77 @@ def upload_camera_images(api_url, token, gpio):
         session.verify = os.getenv("PI_CA_BUNDLE") or True
         session.headers.update({"Authorization": "Bearer " + token, "Content-Type": "image/jpeg"})
         while True:
-            started = time.monotonic()
             try:
-                capture = subprocess.run(
-                    ["fswebcam", "-q", "-d", device, "-p", "MJPEG", "-r", "1280x720",
-                     "--fps", "30", "--no-banner", str(image_path)],
-                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=2,
+                if image_path.exists():
+                    image_path.unlink()
+                # Keep the device open and discard startup frames while exposure settles.
+                with subprocess.Popen([
+                    "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+                    "-f", "video4linux2", "-input_format", "mjpeg", "-video_size", "1280x720",
+                    "-framerate", "30", "-i", device, "-vf", f"trim=start=1,fps=1/{POLL_INTERVAL}",
+                    "-c:v", "mjpeg", "-q:v", "4", "-f", "image2", "-update", "1",
+                    "-atomic_writing", "1", str(image_path),
+                ], stdout=subprocess.DEVNULL) as capture:
+                    try:
+                        forward_camera_frames(capture, image_path, session, api_url, gpio)
+                    finally:
+                        if capture.poll() is None:
+                            capture.terminate()
+                            try:
+                                capture.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                capture.kill()
+            except OSError as exc:
+                logger.warning("Camera capture failed (%s): %s", type(exc).__name__, exc)
+            time.sleep(POLL_INTERVAL)
+
+
+def forward_camera_frames(capture, image_path, session, api_url, gpio):
+    last_frame = time.monotonic()
+    last_mtime = None
+    while capture.poll() is None:
+        now = time.monotonic()
+        try:
+            with image_path.open("rb") as image:
+                mtime = os.fstat(image.fileno()).st_mtime_ns
+                jpeg = image.read() if mtime != last_mtime else None
+        except FileNotFoundError:
+            jpeg = None
+
+        if jpeg is not None:
+            last_mtime = mtime
+            last_frame = now
+            try:
+                response = session.post(
+                    f"{api_url}/images", data=jpeg, headers=gpio.state_headers(),
+                    timeout=2, allow_redirects=False,
                 )
-                if capture.returncode != 0:
-                    logger.warning("Camera capture failed: %s", capture.stderr.decode("utf-8", "replace").strip())
-                else:
-                    with image_path.open("rb") as image:
-                        response = session.post(
-                            f"{api_url}/images", data=image, headers=gpio.state_headers(),
-                            timeout=2, allow_redirects=False,
-                        )
-                    logger.log(logging.INFO if response.status_code == 204 else logging.WARNING,
-                               "Camera upload HTTP %s", response.status_code)
-            except (OSError, RuntimeError, subprocess.TimeoutExpired, requests.RequestException) as exc:
-                logger.warning("Camera request failed (%s): %s", type(exc).__name__, exc)
-            time.sleep(max(0, POLL_INTERVAL - (time.monotonic() - started)))
+                logger.log(logging.INFO if response.status_code == 204 else logging.WARNING,
+                           "Camera upload HTTP %s", response.status_code)
+            except (RuntimeError, requests.RequestException) as exc:
+                logger.warning("Camera upload failed (%s)", type(exc).__name__)
+        elif now - last_frame >= CAMERA_STALL_SECONDS:
+            logger.warning("Camera produced no frames for %s seconds; restarting capture",
+                           CAMERA_STALL_SECONDS)
+            return
+        time.sleep(0.2)
+    logger.warning("Camera capture exited (status %s); restarting capture", capture.returncode)
+
+
+def register_wifi(message):
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sudo", "-n", "/usr/local/sbin/pi-message-wifi"],
+            input=message.encode("utf-8"), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return "Wi-Fi 등록 실패"
+    if result.returncode == 2:
+        return "Wi-Fi 명령 형식 오류"
+    if result.returncode != 0:
+        return "Wi-Fi 등록 실패"
+    return "Wi-Fi 자동 연결 목록에 추가됨"
 
 
 def run():
@@ -254,7 +306,11 @@ def run():
                     number = receive_number(db, message_id)
                     outcome = verify_message(item, signing_key)
                     message = item["message"]
-                    payload = {"outcome": outcome, "reply": f"[{number}] {message}"}
+                    if message.startswith("wifi:"):
+                        reply = register_wifi(message) if outcome == "verified" else "Wi-Fi 인증 오류"
+                        payload = {"outcome": outcome, "reply": f"[{number}] {reply}"}
+                    else:
+                        payload = {"outcome": outcome, "reply": f"[{number}] {message}"}
                     if outcome == "verified" and message.startswith("cmd:"):
                         reply = gpio_reply(db, gpio, message_id, message)
                         payload.update(reply=f"[{number}] {reply}", gpio=gpio.snapshot())

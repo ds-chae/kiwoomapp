@@ -78,7 +78,7 @@ Pi는 수신 순번을 `/home/ubuntu/pi-data/pi-chat-state.sqlite3`에 기록합
 기존 응답 기록은 이전 형식으로 표시됩니다.
 
 ```bash
-sudo apt-get install python3-requests python3-cryptography python3-rpi.gpio fswebcam
+sudo apt-get install python3-requests python3-cryptography python3-rpi.gpio ffmpeg
 sudo groupadd -f --system gpio
 sudo install -m 644 piclient/99-pi-message-gpio.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
@@ -103,9 +103,9 @@ sudo systemctl status --no-pager pi-message.service
 ```
 
 서명이 검증된 메시지는 BCM GPIO 20, 21, 23, 24를 제어할 수 있습니다.
-시작 시 네 핀 모두 LOW입니다. `cmd:20on`은 HIGH, `cmd:20off`는 LOW로
-설정합니다. `cmd:20toggle`은 HIGH로 설정한 뒤 지정된 시간이 지나면
-LOW로 돌아옵니다. 기본 펄스는 200ms이며, `cmd:500delay`는 이후 펄스를
+시작 시 네 핀 모두 HIGH입니다. `cmd:20on`은 HIGH, `cmd:20off`는 LOW로
+설정합니다. `cmd:20toggle`은 LOW로 설정한 뒤 지정된 시간이 지나면
+HIGH로 전환합니다. 기본 펄스는 200ms이며, `cmd:500delay`는 이후 펄스를
 500ms로 설정합니다. `cmd:<20>on`, `cmd:<500>delay`처럼 값을 꺾쇠로
 감싸도 됩니다.
 
@@ -126,10 +126,46 @@ Pi의 로컬 날짜를 기준으로 `/tmp/piyyyymmdd.log`에 폴링과 응답 �
 | `POST /stock/api/pi-chat/next` | Pi Bearer 토큰 | 연결 시각 갱신 및 가장 오래된 대기 메시지 조회 |
 | `POST /stock/api/pi-chat/{id}/result` | Pi Bearer 토큰 | `outcome`과 `reply` 저장 및 대기열의 서명 제거. `reply` 형식은 `[수신 순번] 받은 메시지` |
 
+### Wi-Fi 자동 연결 등록
+
+메시지 화면에서 개인키를 선택한 뒤 `wifi:'SSID','비밀번호'` 형식으로
+보냅니다. 예를 들어 `wifi:'Home:WiFi','example1234'`에서 SSID는
+`Home:WiFi`입니다. 각 필드는 작은따옴표로 감쌉니다. 필드 안의
+작은따옴표는 `\'`, 역슬래시는 `\\`로 입력합니다. 콜론과 쉼표는
+따옴표 안에서 그대로 씁니다. SSID는 UTF-8 기준 1~32바이트이며,
+비밀번호는 WPA-PSK의 인쇄 가능한 ASCII 8~63자 또는 64자리 16진수 키입니다.
+
+Pi는 서명이 유효할 때만 기존 Netplan `wlan0`의 자동 연결 목록에
+추가합니다. 같은 SSID를 다시 등록하면 관리 파일의 해당 키를 갱신합니다.
+저장 전에 기존 설정과 합쳐 격리된 경로에서 `netplan generate`로
+검증합니다. 기존 별도 파일과 중복되는 SSID를 Netplan이 거부하면
+관리 파일은 갱신되지 않습니다.
+현재 연결을 끊지 않도록 즉시 적용하지 않으며, 다음 부팅이나 관리자가
+`netplan apply`를 실행할 때 반영됩니다. Pi에는 파생된 PSK가
+`/etc/netplan/99-pi-message-wifi.yaml`에 권한 `0600`으로 저장됩니다.
+
+`wifi:`로 시작하는 메시지는 Wi-Fi 명령 전용입니다. 형식 오류나
+서명 오류 시에도 입력 원문을 응답으로 표시하지 않습니다. `cmd:`
+GPIO 명령과 그 외의 일반 메시지는 기존 방식으로 처리합니다.
+서버는 전송 대기 중에는 서명 검증에 필요한 원문을 보관합니다.
+조회 화면에서는 원문을 가리고 Pi 응답을 저장할 때 원문을 제거합니다.
+
+웹 서버를 먼저 업데이트한 후 Pi에서 아래 보조 프로그램을 설치하고
+수정한 `chat_client.py`로 `pi-message.service`를 재시작합니다.
+아래 명령은 Pi의 `wlan0`가 이미 Netplan으로 설정되어 있는 경우에 사용합니다.
+
+```bash
+sudo visudo -cf ./pi-message-wifi.sudoers
+sudo install -o root -g root -m 0755 wifi_config.py /usr/local/sbin/pi-message-wifi
+sudo install -o root -g root -m 0440 pi-message-wifi.sudoers /etc/sudoers.d/pi-message-wifi
+sudo systemctl restart pi-message.service
+```
+
 ### USB 카메라
 
-Pi는 메시지 폴링과 별도로 2초 간격으로 USB 카메라에서 320×240
-YUYV 프레임을 촬영해 JPEG로 서버에 전송합니다. 기본 장치는
+Pi는 USB 카메라의 1280×720 MJPEG 스트림을 계속 열어 둡니다. 노출이
+안정되도록 스트림 시작 후 첫 1초를 건너뛰고, 메시지 폴링과 별도로
+2초마다 JPEG를 서버에 전송합니다. 기본 장치는
 `/dev/video0`이며, 다른 장치는
 `PI_CAMERA_DEVICE`로 선택합니다. 서비스는 카메라 접근을 위해 `video`
 그룹 권한으로도 실행됩니다.
