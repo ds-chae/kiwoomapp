@@ -29,3 +29,5 @@ __pycache__/
 /50300130_appkey (1).txt
 /50300130_secretkey (1).txt
 /.env
+/naverocr.json
+/chat-browser-private.pem
