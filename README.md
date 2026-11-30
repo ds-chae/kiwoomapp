@@ -4,7 +4,8 @@ A comprehensive stock trading application using Kiwoom.com API with web-based in
 
 ## Raspberry Pi 메시지
 
-서버의 `/stock/pi-chat`을 열거나 잔고 화면에서 **Pi 메시지**를 선택합니다.
+PC 브라우저에서 [Pi 메시지 화면](https://sojucoin.com/stock/pi-chat)을
+열거나 잔고 화면에서 **Pi 메시지**를 선택합니다.
 앱 계정으로 로그인하고 **서명 개인키**를 선택한 뒤,
 맨 위 입력줄에 메시지를 쓰고 **전송**을 누릅니다. 입력줄 아래에 최신
 메시지 50건과 각 메시지의 상태가 표시됩니다. Pi는 검증 결과와 함께
@@ -87,6 +88,8 @@ sudo udevadm trigger --sysname-match=gpiomem
 
 root 소유, 권한 `0600`으로 `/etc/kiwoom-pi-chat.env`를 만들어 아래 값을
 설정합니다. 서버가 사설 CA를 쓰는 경우에만 `PI_CA_BUNDLE`을 추가합니다.
+Pi에는 `task.json`을 둘 필요가 없습니다. 이 파일은 웹 서버의
+`autotr.py`가 작업 디렉터리에서 읽는 설정입니다.
 
 ```ini
 PI_SERVER_URL=https://example.net
@@ -108,6 +111,13 @@ sudo systemctl status --no-pager pi-message.service
 HIGH로 전환합니다. 기본 펄스는 200ms이며, `cmd:500delay`는 이후 펄스를
 500ms로 설정합니다. `cmd:<20>on`, `cmd:<500>delay`처럼 값을 꺾쇠로
 감싸도 됩니다.
+
+GPIO 번호는 BCM 기준입니다. GPIO 20은 물리 핀 38, GPIO 21은 물리 핀
+40입니다. `on`에서 릴레이 LED가 꺼지고 `off`에서 켜지면 보드 입력은
+LOW에서 활성화되는 것으로 보입니다. 접점 상태를 확인하려면
+기계식 릴레이의 부하 전원을 분리한 뒤
+`COM–NO` 접점의 도통 변화를 확인합니다. LOW 활성 보드에서 핀이
+HIGH로 대기 중이면 `toggle`은 **HIGH → LOW → HIGH** 펄스로 동작합니다.
 
 `/stock/pi-chat`에서 최신 카메라 이미지, GPIO 상태와 현재 Toggle 지연을
 확인할 수 있습니다. 버튼과 지연 설정을 사용하려면 브라우저에서 서명 개인키를
@@ -170,7 +180,8 @@ Pi는 USB 카메라의 1280×720 MJPEG 스트림을 계속 열어 둡니다. 노
 `PI_CAMERA_DEVICE`로 선택합니다. 서비스는 카메라 접근을 위해 `video`
 그룹 권한으로도 실행됩니다.
 
-PC에서 `/stock/pi-camera`에 접속하고 로그인하면 이미지가 서버에 도착한
+PC에서 [Pi 카메라 화면](https://sojucoin.com/stock/pi-camera)에 접속하고
+로그인하면 이미지가 서버에 도착한
 최신순으로 표시됩니다. **새로고침**으로 새 이미지를 불러오고
 **이전 이미지 더 보기**로 다음 50건을 조회합니다. **전체 삭제**는
 저장된 카메라 이미지를 모두 삭제합니다. Pi가 계속 실행 중이면
@@ -185,6 +196,26 @@ PC에서 `/stock/pi-camera`에 접속하고 로그인하면 이미지가 서버�
 | `GET /stock/api/pi-chat/images` | 로그인 세션 | 최신 이미지 목록. `before`로 이전 페이지 조회 |
 | `GET /stock/api/pi-chat/images/{id}` | 로그인 세션 | JPEG 조회 |
 | `DELETE /stock/api/pi-chat/images` | 로그인 세션 | 저장된 이미지 전체 삭제 |
+
+### COM6 배포와 검증 기록
+
+- COM6에서 Pi 콘솔을 115200 baud로 연결합니다. `ubuntu login:`이
+  보이면 Pi에 로그인해야 합니다. PuTTY로 로그인했다면 셸을 종료하지
+  않은 채 창을 닫아 COM6을 비운 뒤 배포 연결을 엽니다.
+- 메시지 폴링이 HTTP 404이면 해당 API가 운영 서버와 HTTPS 프록시에
+  배포됐는지 확인합니다. HTTP 503과 `Pi chat device token is missing`이
+  함께 나오면 웹 서버에서 `PI_CHAT_DEVICE_TOKEN`을 읽지 못한 상태입니다.
+  서버에 Pi와 같은 토큰을 설정한 뒤 `autotr.py`를 재시작합니다.
+- 2026-11-30 카메라 수정본을 Pi에 배포했습니다. FFmpeg로 USB 스트림을
+  유지한 상태에서 연속 10장의 촬영 간격은 1.99~2.01초였습니다. 이미지
+  윗부분의 평균 밝기 범위는 255단계 중 약 1단계였고, 확인 구간에
+  `Failed to resubmit video URB`가 새로 기록되지 않았습니다. 운영
+  서버의 이미지 업로드 응답은 HTTP 204였습니다.
+- 같은 날 GPIO 수정본을 배포하고 `pi-message.service`를 재시작했습니다.
+  메시지 폴링 HTTP 204와 GPIO 20·21·23·24의 초기 HIGH를 확인했습니다.
+  토글 순서는 모의 GPIO로 검증했고 실제 릴레이는 작동시키지 않았습니다.
+- Wi-Fi 명령의 이스케이프, 채팅 기록 가림, GPIO 명령 및 일반 에코와의
+  호환성은 로컬에서 확인했습니다. 이 기능은 Pi에 배포하지 않았습니다.
 
 ## Raspberry Pi 작업 관리
 
