@@ -6,6 +6,7 @@ import requests
 import json
 import os
 import mimetypes
+import re
 from urllib.parse import quote
 from datetime import datetime, timedelta, time, date
 from fn_kt00001 import get_yesu_list
@@ -34,7 +35,7 @@ import uuid
 
 from ka10080 import get_bun_chart, get_price_index, get_ka10080_error
 from ka10081 import get_day_chart
-from ka10100 import get_stockinfo, get_pl
+from ka10100 import get_stockinfo, get_pl, stockinfos
 
 
 
@@ -4678,6 +4679,69 @@ def get_gap_price(token_for_api, stk_cd, stk_nm):
     except Exception as ex:
         print('get_gap_price exception {}'.format(str(ex)))
         return {}
+
+DAILY_CHART_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chart_data", "day")
+DAILY_CHART_FILENAME = re.compile(r"(?:(?P<snapshot>[0-9]{8})_)?(?P<code>[0-9A-Z]+)\.json")
+
+
+def iter_saved_daily_charts(sk_cd: str | None = None):
+    try:
+        with os.scandir(DAILY_CHART_DIR) as entries:
+            files = []
+            for entry in entries:
+                match = DAILY_CHART_FILENAME.fullmatch(entry.name)
+                if not match or not entry.is_file(follow_symlinks=False):
+                    continue
+                code = match["code"]
+                if sk_cd is None or sk_cd == code:
+                    files.append((match["snapshot"] or "", code, entry.path))
+    except FileNotFoundError:
+        return
+
+    for _, code, path in sorted(files, reverse=True):
+        try:
+            with open(path, encoding="utf-8") as chart_file:
+                rows = json.load(chart_file)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rows, list):
+            rows = [row for row in rows if isinstance(row, dict) and isinstance(row.get("dt"), str) and row["dt"]]
+            if rows:
+                yield code, rows
+
+
+@app.get("/api/stocks")
+@app.get("/stock/api/stocks")
+def get_saved_daily_chart_stocks():
+    """List stocks with saved daily candles."""
+    names_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "stocknames.json")
+    try:
+        with open(names_path, encoding="utf-8") as names_file:
+            names = json.load(names_file)
+    except (OSError, ValueError):
+        names = {}
+    if not isinstance(names, dict):
+        names = {}
+
+    codes = {code for code, _ in iter_saved_daily_charts()}
+    return [
+        {"sk_cd": code, "sk_nm": names.get(code) or stockinfos.get(code, {}).get("name") or ""}
+        for code in sorted(codes)
+    ]
+
+
+@app.get("/api/daily-chart")
+@app.get("/stock/api/daily-chart")
+def get_saved_daily_chart(sk_cd: str):
+    """Return saved daily candles, preferring the latest snapshot for each date."""
+    by_date = {}
+    for _, rows in iter_saved_daily_charts(sk_cd):
+        for row in rows:
+            by_date.setdefault(row["dt"], row)
+    if not by_date:
+        raise HTTPException(status_code=404, detail="Daily chart not found")
+    return [by_date[dt] for dt in sorted(by_date, reverse=True)]
+
 
 @app.get("/api/stock-price-info/{stock_code}")
 @app.get("/stock/api/stock-price-info/{stock_code}")
