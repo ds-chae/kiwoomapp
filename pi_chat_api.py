@@ -14,7 +14,15 @@ from pydantic import BaseModel, Field, StrictBool, ValidationError, field_valida
 from starlette.concurrency import run_in_threadpool
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
+MAX_MESSAGE_BYTES = 64 * 1024
 GPIO_PORTS = {"20", "21", "23", "24"}
+WIFI_REDACTED = "wifi: [내용 숨김]"
+WIFI_REPLIES = {
+    "Wi-Fi 인증 오류",
+    "Wi-Fi 명령 형식 오류",
+    "Wi-Fi 등록 실패",
+    "Wi-Fi 자동 연결 목록에 추가됨",
+}
 
 
 class Message(BaseModel):
@@ -125,6 +133,17 @@ def save_camera_image(jpeg: bytes, gpio):
         save_gpio_state(db, gpio)
 
 
+def queue_message(payload):
+    with closing(connect()) as db, db:
+        try:
+            db.execute(
+                "INSERT INTO messages (id, message, signature) VALUES (?, ?, ?)",
+                (str(payload.id), payload.message, payload.signature),
+            )
+        except sqlite3.IntegrityError:
+            raise HTTPException(409, "Message ID already exists") from None
+
+
 def create_chat_router(require_login):
     router = APIRouter(prefix="/stock/api/pi-chat")
 
@@ -134,8 +153,12 @@ def create_chat_router(require_login):
         with closing(connect()) as db:
             online = device_is_online(db)
             rows = db.execute("""
-                SELECT id, message, outcome, reply FROM messages ORDER BY seq DESC LIMIT 50
-            """).fetchall()
+                SELECT id, outcome,
+                       CASE WHEN substr(message, 1, 5) = 'wifi:' THEN ? ELSE message END AS message,
+                       CASE WHEN substr(message, 1, 5) = 'wifi:' AND message != ?
+                            THEN NULL ELSE reply END AS reply
+                FROM messages ORDER BY seq DESC LIMIT 50
+            """, (WIFI_REDACTED, WIFI_REDACTED)).fetchall()
         return {
             "online": online,
             "messages": [dict(row) for row in rows],
@@ -157,19 +180,17 @@ def create_chat_router(require_login):
         }
 
     @router.post("", status_code=202, dependencies=[Depends(require_login)])
-    def submit(payload: Message):
+    async def submit(request: Request):
+        body = bytearray()
+        async for chunk in request.stream():
+            if len(body) + len(chunk) > MAX_MESSAGE_BYTES:
+                raise HTTPException(413, "Message exceeds size limit")
+            body.extend(chunk)
         try:
-            payload.message.encode("utf-8")
-        except UnicodeEncodeError:
-            raise HTTPException(422, "Message is not valid UTF-8") from None
-        with closing(connect()) as db, db:
-            try:
-                db.execute(
-                    "INSERT INTO messages (id, message, signature) VALUES (?, ?, ?)",
-                    (str(payload.id), payload.message, payload.signature),
-                )
-            except sqlite3.IntegrityError:
-                raise HTTPException(409, "Message ID already exists") from None
+            payload = Message.model_validate_json(body)
+        except ValidationError:
+            raise HTTPException(422, "Invalid message") from None
+        await run_in_threadpool(queue_message, payload)
         return {"id": payload.id}
 
     @router.post("/next", dependencies=[Depends(require_pi)])
@@ -194,14 +215,25 @@ def create_chat_router(require_login):
         except UnicodeEncodeError:
             raise HTTPException(422, "Reply is not valid UTF-8") from None
         with closing(connect()) as db, db:
+            db.execute("PRAGMA secure_delete = ON")
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT message FROM messages WHERE id = ?", (str(message_id),)).fetchone()
+            if row is None:
+                raise HTTPException(404, "Unknown message")
+            message, reply = row["message"], result.reply
+            if message.startswith("wifi:"):
+                message = WIFI_REDACTED
+                prefix, _, status = reply.partition("] ")
+                if result.outcome == "signature_error":
+                    status = "Wi-Fi 인증 오류"
+                elif status not in WIFI_REPLIES:
+                    status = "Wi-Fi 명령 미지원"
+                reply = f"{prefix}] {status}"
             updated = db.execute("""
-                UPDATE messages SET outcome = ?, reply = ?, signature = ''
+                UPDATE messages SET outcome = ?, reply = ?, signature = '', message = ?
                 WHERE id = ? AND (outcome IS NULL OR (outcome = ? AND reply = ?))
-            """, (result.outcome, result.reply, str(message_id), result.outcome, result.reply))
+            """, (result.outcome, reply, message, str(message_id), result.outcome, reply))
             if not updated.rowcount:
-                row = db.execute("SELECT outcome FROM messages WHERE id = ?", (str(message_id),))
-                if row.fetchone() is None:
-                    raise HTTPException(404, "Unknown message")
                 raise HTTPException(409, "Result already recorded")
             if result.outcome == "verified":
                 save_gpio_state(db, result.gpio)

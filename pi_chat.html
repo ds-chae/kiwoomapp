@@ -74,7 +74,8 @@
         </section>
         <section id="messages-view" aria-label="메시지 보기" hidden>
             <form id="chat">
-                <input id="message" aria-label="메시지" placeholder="메시지" maxlength="4000" required>
+                <input id="message" aria-label="메시지" placeholder="메시지" maxlength="4000"
+                       autocomplete="off" spellcheck="false" required>
                 <button id="send" disabled>전송</button>
             </form>
             <ol id="messages" aria-label="메시지와 응답"></ol>
