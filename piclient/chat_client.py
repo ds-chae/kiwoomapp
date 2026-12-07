@@ -1,7 +1,6 @@
 """Poll the chat server and verify browser signatures on the Raspberry Pi."""
 
 import base64
-import json
 import logging
 import os
 import re
@@ -32,10 +31,11 @@ CONTEXT = "kiwoom-pi-chat-v1\n"
 LOG_DIR = Path("/tmp")
 LOG_NAME = re.compile(r"pi[0-9]{8}\.log")
 LOG_RETENTION_SECONDS = 48 * 60 * 60
-GPIO_PORTS = (20, 21, 23, 24)
-GPIO_PORT_NAMES = {str(port): port for port in GPIO_PORTS}
-GPIO_COMMAND = re.compile(r"cmd:(?:<([0-9]+)>|([0-9]+))(on|off|toggle|delay)")
-MAX_GPIO_DELAY_MS = int(threading.TIMEOUT_MAX * 1000)
+MOTOR1_PINS = (20, 21, 16, 26)
+MOTOR1_PHASES = ((1, 1, 0, 0), (0, 1, 1, 0), (0, 0, 1, 1), (1, 0, 0, 1))
+MOTOR1_STEP_SECONDS = 0.004
+MOTOR1_MAX_STEPS = 500
+MOTOR1_COMMAND = re.compile(r"motor1:([+-]?[0-9]{1,3})")
 logger = logging.getLogger("pi-message")
 
 
@@ -87,98 +87,59 @@ def receive_number(db, message_id):
         return db.execute("SELECT seq FROM received WHERE id = ?", (message_id,)).fetchone()[0]
 
 
-class GPIOController:
-    def __init__(self):
+class StepperMotor:
+    def __init__(self, pins=MOTOR1_PINS):
         from RPi import GPIO
 
         self.gpio = GPIO
-        self.delay_ms = 200
-        self.lock = threading.Lock()
-        self.pulses = {}
+        self.pins = pins
+        self.phase = 0
         GPIO.setmode(GPIO.BCM)
-        GPIO.setup(GPIO_PORTS, GPIO.OUT, initial=GPIO.HIGH)
+        GPIO.setup(self.pins, GPIO.OUT, initial=GPIO.LOW)
 
     def execute(self, message):
-        match = GPIO_COMMAND.fullmatch(message)
-        if not match:
-            return "GPIO error: invalid command"
-        bracketed_value, plain_value, action = match.groups()
-        value = bracketed_value or plain_value
-        if action == "delay":
-            digits = value.lstrip("0") or "0"
-            if len(digits) > len(str(MAX_GPIO_DELAY_MS)) or int(digits) > MAX_GPIO_DELAY_MS:
-                return "GPIO error: invalid delay"
-            milliseconds = int(digits)
-            with self.lock:
-                self.delay_ms = milliseconds
-            return f"GPIO delay {milliseconds} ms"
+        match = MOTOR1_COMMAND.fullmatch(message)
+        steps = int(match.group(1)) if match else 0
+        if not 0 < abs(steps) <= MOTOR1_MAX_STEPS:
+            return "Motor 1 오류: -500~500 범위에서 0이 아닌 정수를 입력하세요."
 
-        port = GPIO_PORT_NAMES.get(value)
-        if port is None:
-            return "GPIO error: invalid port"
-        with self.lock:
-            self.gpio.output(port, self.gpio.HIGH if action == "on" else self.gpio.LOW)
-            previous = self.pulses.pop(port, None)
-            if previous is not None:
-                previous.cancel()
-            if action == "toggle":
-                pulse = threading.Timer(self.delay_ms / 1000, self.finish_pulse, args=(port,))
-                pulse.daemon = True
-                self.pulses[port] = pulse
-                try:
-                    pulse.start()
-                except RuntimeError:
-                    del self.pulses[port]
-                    self.gpio.output(port, self.gpio.HIGH)
-                    raise
-        return f"GPIO {port} {action}"
+        self.move(steps)
+        return f"Motor 1: {steps:+d} 스텝 완료"
 
-    def finish_pulse(self, port):
-        with self.lock:
-            if self.pulses.get(port) is threading.current_thread():
-                try:
-                    self.gpio.output(port, self.gpio.HIGH)
-                except (OSError, RuntimeError):
-                    logger.exception("Failed to end GPIO %d pulse", port)
-                finally:
-                    del self.pulses[port]
-
-    def snapshot(self):
-        with self.lock:
-            ports = {str(port): bool(self.gpio.input(port)) for port in GPIO_PORTS}
-            return {"observed_at": time.time(), "ports": ports, "delay_ms": self.delay_ms}
-
-    def state_headers(self):
-        return {"X-Pi-GPIO": json.dumps(self.snapshot(), separators=(",", ":"))}
+    def move(self, steps):
+        direction = 1 if steps > 0 else -1
+        try:
+            for _ in range(abs(steps)):
+                self.phase = (self.phase + direction) % len(MOTOR1_PHASES)
+                self.gpio.output(self.pins, MOTOR1_PHASES[self.phase])
+                time.sleep(MOTOR1_STEP_SECONDS)
+        finally:
+            self.gpio.output(self.pins, self.gpio.LOW)
 
     def close(self):
-        with self.lock:
-            for pulse in self.pulses.values():
-                pulse.cancel()
-            self.pulses.clear()
-            self.gpio.output(GPIO_PORTS, self.gpio.LOW)
+        self.gpio.cleanup(self.pins)
 
 
-def gpio_reply(db, gpio, message_id, message):
+def motor_reply(db, motor, message_id, message):
     with db:
-        # Claim before changing hardware so a retried message cannot repeat a pulse.
+        # Claim before changing hardware so a retried message cannot repeat a move.
         claimed = db.execute(
-            "INSERT OR IGNORE INTO gpio_commands (id, reply) VALUES (?, ?)",
-            (message_id, "GPIO error: command interrupted"),
+            "INSERT OR IGNORE INTO motor_commands (id, reply) VALUES (?, ?)",
+            (message_id, "Motor 1 오류: 이동 중단"),
         ).rowcount
         if not claimed:
-            return db.execute("SELECT reply FROM gpio_commands WHERE id = ?", (message_id,)).fetchone()[0]
+            return db.execute("SELECT reply FROM motor_commands WHERE id = ?", (message_id,)).fetchone()[0]
     try:
-        reply = gpio.execute(message)
+        reply = motor.execute(message)
     except (OSError, RuntimeError):
-        logger.exception("GPIO command failed")
-        reply = "GPIO error: hardware operation failed"
+        logger.exception("Motor 1 command failed")
+        reply = "Motor 1 오류: 하드웨어 구동 실패"
     with db:
-        db.execute("UPDATE gpio_commands SET reply = ? WHERE id = ?", (reply, message_id))
+        db.execute("UPDATE motor_commands SET reply = ? WHERE id = ?", (reply, message_id))
     return reply
 
 
-def upload_camera_images(api_url, token, gpio):
+def upload_camera_images(api_url, token):
     device = os.getenv("PI_CAMERA_DEVICE", "/dev/video0")
     with tempfile.TemporaryDirectory(prefix="pi-camera-") as directory, requests.Session() as session:
         image_path = Path(directory) / "frame.jpg"
@@ -197,7 +158,7 @@ def upload_camera_images(api_url, token, gpio):
                     "-atomic_writing", "1", str(image_path),
                 ], stdout=subprocess.DEVNULL) as capture:
                     try:
-                        forward_camera_frames(capture, image_path, session, api_url, gpio)
+                        forward_camera_frames(capture, image_path, session, api_url)
                     finally:
                         if capture.poll() is None:
                             capture.terminate()
@@ -210,7 +171,7 @@ def upload_camera_images(api_url, token, gpio):
             time.sleep(POLL_INTERVAL)
 
 
-def forward_camera_frames(capture, image_path, session, api_url, gpio):
+def forward_camera_frames(capture, image_path, session, api_url):
     last_frame = time.monotonic()
     last_mtime = None
     while capture.poll() is None:
@@ -227,7 +188,7 @@ def forward_camera_frames(capture, image_path, session, api_url, gpio):
             last_frame = now
             try:
                 response = session.post(
-                    f"{api_url}/images", data=jpeg, headers=gpio.state_headers(),
+                    f"{api_url}/images", data=jpeg,
                     timeout=2, allow_redirects=False,
                 )
                 logger.log(logging.INFO if response.status_code == 204 else logging.WARNING,
@@ -274,7 +235,7 @@ def run():
 
     state_path = Path(os.getenv("PI_CHAT_STATE_DB", str(DEFAULT_STATE_DB)))
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(GPIOController()) as gpio, \
+    with closing(StepperMotor()) as motor, \
             closing(sqlite3.connect(str(state_path))) as db, requests.Session() as session:
         db.execute("""
             CREATE TABLE IF NOT EXISTS received (
@@ -282,11 +243,11 @@ def run():
                 id TEXT UNIQUE NOT NULL
             )
         """)
-        db.execute("CREATE TABLE IF NOT EXISTS gpio_commands (id TEXT PRIMARY KEY, reply TEXT NOT NULL)")
+        db.execute("CREATE TABLE IF NOT EXISTS motor_commands (id TEXT PRIMARY KEY, reply TEXT NOT NULL)")
         session.verify = os.getenv("PI_CA_BUNDLE") or True
         token = os.environ["PI_CHAT_DEVICE_TOKEN"]
         session.headers["Authorization"] = "Bearer " + token
-        threading.Thread(target=upload_camera_images, args=(api_url, token, gpio),
+        threading.Thread(target=upload_camera_images, args=(api_url, token),
                          name="pi-camera", daemon=True).start()
         next_cleanup = 0
         logger.info("Pi message client started")
@@ -297,7 +258,7 @@ def run():
                 next_cleanup = started + 60
             try:
                 response = session.post(
-                    f"{api_url}/next", headers=gpio.state_headers(), timeout=2, allow_redirects=False,
+                    f"{api_url}/next", timeout=2, allow_redirects=False,
                 )
                 logger.info("Poll HTTP %s", response.status_code)
                 if response.status_code == 200:
@@ -311,9 +272,9 @@ def run():
                         payload = {"outcome": outcome, "reply": f"[{number}] {reply}"}
                     else:
                         payload = {"outcome": outcome, "reply": f"[{number}] {message}"}
-                    if outcome == "verified" and message.startswith("cmd:"):
-                        reply = gpio_reply(db, gpio, message_id, message)
-                        payload.update(reply=f"[{number}] {reply}", gpio=gpio.snapshot())
+                    if outcome == "verified" and message.startswith("motor1:"):
+                        reply = motor_reply(db, motor, message_id, message)
+                        payload["reply"] = f"[{number}] {reply}"
                     result = session.post(
                         f"{api_url}/{message_id}/result",
                         json=payload,

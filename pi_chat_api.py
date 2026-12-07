@@ -10,12 +10,11 @@ from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from pydantic import BaseModel, Field, StrictBool, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_MESSAGE_BYTES = 64 * 1024
-GPIO_PORTS = {"20", "21", "23", "24"}
 WIFI_REDACTED = "wifi: [내용 숨김]"
 WIFI_REPLIES = {
     "Wi-Fi 인증 오류",
@@ -31,23 +30,9 @@ class Message(BaseModel):
     signature: str = Field(pattern=r"^[A-Za-z0-9+/]{342}==$")
 
 
-class GPIOState(BaseModel):
-    observed_at: float = Field(gt=0, allow_inf_nan=False)
-    ports: dict[str, StrictBool]
-    delay_ms: int | None = Field(default=None, strict=True, ge=0)
-
-    @field_validator("ports")
-    @classmethod
-    def validate_ports(cls, ports):
-        if ports.keys() != GPIO_PORTS:
-            raise ValueError("Expected GPIO ports 20, 21, 23 and 24")
-        return ports
-
-
 class Result(BaseModel):
     outcome: Literal["verified", "signature_error"]
     reply: str = Field(max_length=4030, pattern=r"^\[[1-9][0-9]{0,18}\] ")
-    gpio: GPIOState | None = None
 
 
 def connect():
@@ -77,11 +62,6 @@ def init_chat_db():
                 uploaded_at REAL NOT NULL,
                 jpeg BLOB NOT NULL
             );
-            CREATE TABLE IF NOT EXISTS gpio_state (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                observed_at REAL NOT NULL,
-                state TEXT NOT NULL
-            );
         """)
         db.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
@@ -103,34 +83,14 @@ def require_pi(authorization: str = Header(default="")):
         raise HTTPException(401, "Invalid device token")
 
 
-def read_gpio_header(request: Request):
-    value = request.headers.get("x-pi-gpio")
-    if value is None:
-        return None
-    try:
-        return GPIOState.model_validate_json(value)
-    except ValidationError:
-        raise HTTPException(422, "Invalid GPIO state") from None
-
-
-def save_gpio_state(db, gpio):
-    if gpio is not None:
-        db.execute("""
-            INSERT INTO gpio_state (id, observed_at, state) VALUES (1, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET observed_at = excluded.observed_at, state = excluded.state
-            WHERE excluded.observed_at > gpio_state.observed_at
-        """, (gpio.observed_at, gpio.model_dump_json()))
-
-
 def device_is_online(db):
     polled = db.execute("SELECT polled_at FROM heartbeat WHERE id = 1").fetchone()
     return polled is not None and 0 <= time.time() - polled["polled_at"] <= 3
 
 
-def save_camera_image(jpeg: bytes, gpio):
+def save_camera_image(jpeg: bytes):
     with closing(connect()) as db, db:
         db.execute("INSERT INTO camera_images (uploaded_at, jpeg) VALUES (?, ?)", (time.time(), jpeg))
-        save_gpio_state(db, gpio)
 
 
 def queue_message(payload):
@@ -172,11 +132,9 @@ def create_chat_router(require_login):
             image = db.execute("""
                 SELECT id, uploaded_at FROM camera_images ORDER BY id DESC LIMIT 1
             """).fetchone()
-            gpio = db.execute("SELECT state FROM gpio_state WHERE id = 1").fetchone()
         return {
             "online": online,
             "image": dict(image) if image is not None else None,
-            "gpio": GPIOState.model_validate_json(gpio["state"]) if gpio is not None else None,
         }
 
     @router.post("", status_code=202, dependencies=[Depends(require_login)])
@@ -194,12 +152,10 @@ def create_chat_router(require_login):
         return {"id": payload.id}
 
     @router.post("/next", dependencies=[Depends(require_pi)])
-    def poll(request: Request, response: Response):
+    def poll(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        gpio = read_gpio_header(request)
         with closing(connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO heartbeat VALUES (1, ?)", (time.time(),))
-            save_gpio_state(db, gpio)
             row = db.execute("""
                 SELECT id, message, signature FROM messages
                 WHERE outcome IS NULL ORDER BY seq LIMIT 1
@@ -235,14 +191,11 @@ def create_chat_router(require_login):
             """, (result.outcome, reply, message, str(message_id), result.outcome, reply))
             if not updated.rowcount:
                 raise HTTPException(409, "Result already recorded")
-            if result.outcome == "verified":
-                save_gpio_state(db, result.gpio)
 
     @router.post("/images", status_code=204, dependencies=[Depends(require_pi)])
     async def upload_camera_image(request: Request):
         if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "image/jpeg":
             raise HTTPException(415, "Expected image/jpeg")
-        gpio = read_gpio_header(request)
         image = bytearray()
         async for chunk in request.stream():
             if len(image) + len(chunk) > MAX_IMAGE_BYTES:
@@ -250,7 +203,7 @@ def create_chat_router(require_login):
             image.extend(chunk)
         if not image.startswith(b"\xff\xd8\xff") or not image.endswith(b"\xff\xd9"):
             raise HTTPException(422, "Invalid JPEG")
-        await run_in_threadpool(save_camera_image, bytes(image), gpio)
+        await run_in_threadpool(save_camera_image, bytes(image))
 
     @router.get("/images", dependencies=[Depends(require_login)])
     def list_camera_images(response: Response, before: int | None = None):

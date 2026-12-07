@@ -79,7 +79,7 @@ Pi는 수신 순번을 `/home/ubuntu/pi-data/pi-chat-state.sqlite3`에 기록합
 기존 응답 기록은 이전 형식으로 표시됩니다.
 
 ```bash
-sudo apt-get install python3-requests python3-cryptography python3-rpi.gpio ffmpeg
+sudo apt-get install python3-requests python3-cryptography python3-rpi.gpio python3-yaml ffmpeg
 sudo groupadd -f --system gpio
 sudo install -m 644 piclient/99-pi-message-gpio.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
@@ -105,25 +105,28 @@ sudo systemctl enable --now pi-message.service
 sudo systemctl status --no-pager pi-message.service
 ```
 
-서명이 검증된 메시지는 BCM GPIO 20, 21, 23, 24를 제어할 수 있습니다.
-시작 시 네 핀 모두 HIGH입니다. `cmd:20on`은 HIGH, `cmd:20off`는 LOW로
-설정합니다. `cmd:20toggle`은 LOW로 설정한 뒤 지정된 시간이 지나면
-HIGH로 전환합니다. 기본 펄스는 200ms이며, `cmd:500delay`는 이후 펄스를
-500ms로 설정합니다. `cmd:<20>on`, `cmd:<500>delay`처럼 값을 꺾쇠로
-감싸도 됩니다.
+### Motor 1
 
-GPIO 번호는 BCM 기준입니다. GPIO 20은 물리 핀 38, GPIO 21은 물리 핀
-40입니다. `on`에서 릴레이 LED가 꺼지고 `off`에서 켜지면 보드 입력은
-LOW에서 활성화되는 것으로 보입니다. 접점 상태를 확인하려면
-기계식 릴레이의 부하 전원을 분리한 뒤
-`COM–NO` 접점의 도통 변화를 확인합니다. LOW 활성 보드에서 핀이
-HIGH로 대기 중이면 `toggle`은 **HIGH → LOW → HIGH** 펄스로 동작합니다.
+28BYJ 스텝 모터는 ULN2003 드라이버에 연결합니다. 드라이버의 IN1, IN2,
+IN3, IN4는 각각 BCM GPIO 20, 21, 16, 26에 연결하고 Pi와 드라이버의
+GND를 공통으로 연결합니다.
 
-`/stock/pi-chat`에서 최신 카메라 이미지, GPIO 상태와 현재 Toggle 지연을
-확인할 수 있습니다. 버튼과 지연 설정을 사용하려면 브라우저에서 서명 개인키를
-선택합니다. 메시지 기록과 원본 이미지 갤러리는 이 화면에서 열 수 있습니다.
-Pi는 카메라 업로드와 폴링에 네 포트의 상태를 포함하고, 검증된 GPIO 명령의
-처리 결과에도 현재 상태를 함께 보냅니다.
+`/stock/pi-chat`의 제어 화면에서 서명 개인키를 선택한 뒤 **Motor 1**의
+스텝 수를 입력하고 **이동**을 누릅니다. `100`은 전진 100스텝,
+`-100`은 후진 100스텝입니다. 한 번에 1~500 풀 스텝을 지정할 수 있으며
+이동이 끝나면 모터 코일의 전류를 차단합니다. 처리 결과는 **메시지 보기**에
+표시됩니다. Pi는 서명 검증을 통과한 `motor1:` 명령만 실행하며 응답을
+재전송할 때 같은 이동을 반복하지 않습니다.
+
+Pi에서 모터를 직접 테스트할 때는 서비스와 GPIO를 동시에 사용하지 않도록
+`pi-message.service`를 잠시 중지합니다. `chat_client.py`와 같은 디렉터리의
+`mtest.py`를 실행한 뒤 서비스를 다시 시작합니다.
+
+```bash
+sudo systemctl stop pi-message.service
+sudo python3 /home/ubuntu/pi-message/mtest.py 20 21 16 26 100
+sudo systemctl start pi-message.service
+```
 
 Pi의 로컬 날짜를 기준으로 `/tmp/piyyyymmdd.log`에 폴링과 응답 전송
 결과를 기록합니다. 시작할 때와 실행 중 매분 로그를 확인하고, 최종 수정
@@ -144,19 +147,19 @@ Pi의 로컬 날짜를 기준으로 `/tmp/piyyyymmdd.log`에 폴링과 응답 �
 작은따옴표는 `\'`, 역슬래시는 `\\`로 입력합니다. 콜론과 쉼표는
 따옴표 안에서 그대로 씁니다. SSID는 UTF-8 기준 1~32바이트이며,
 비밀번호는 WPA-PSK의 인쇄 가능한 ASCII 8~63자 또는 64자리 16진수 키입니다.
+이 Netplan 구성에서는 SSID에 큰따옴표나 제어 문자를 사용할 수 없습니다.
 
 Pi는 서명이 유효할 때만 기존 Netplan `wlan0`의 자동 연결 목록에
 추가합니다. 같은 SSID를 다시 등록하면 관리 파일의 해당 키를 갱신합니다.
 저장 전에 기존 설정과 합쳐 격리된 경로에서 `netplan generate`로
-검증합니다. 기존 별도 파일과 중복되는 SSID를 Netplan이 거부하면
-관리 파일은 갱신되지 않습니다.
+검증합니다. 다른 설정 파일에 이미 등록된 SSID는 해당 파일에서 관리합니다.
 현재 연결을 끊지 않도록 즉시 적용하지 않으며, 다음 부팅이나 관리자가
 `netplan apply`를 실행할 때 반영됩니다. Pi에는 파생된 PSK가
 `/etc/netplan/99-pi-message-wifi.yaml`에 권한 `0600`으로 저장됩니다.
 
 `wifi:`로 시작하는 메시지는 Wi-Fi 명령 전용입니다. 형식 오류나
-서명 오류 시에도 입력 원문을 응답으로 표시하지 않습니다. `cmd:`
-GPIO 명령과 그 외의 일반 메시지는 기존 방식으로 처리합니다.
+서명 오류 시에도 입력 원문을 응답으로 표시하지 않습니다. 일반 메시지는
+받은 내용을 응답으로 돌려줍니다.
 서버는 전송 대기 중에는 서명 검증에 필요한 원문을 보관합니다.
 조회 화면에서는 원문을 가리고 Pi 응답을 저장할 때 원문을 제거합니다.
 

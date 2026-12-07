@@ -23,17 +23,9 @@
         .frame img { grid-area: 1 / 1; display: block; width: 100%; height: 100%; object-fit: contain; }
         .frame p { grid-area: 1 / 1; margin: 0; padding: 1rem; text-align: center; }
         figcaption { margin-top: .4rem; color: #43596b; font-size: .875rem; }
-        .ports { max-width: 48rem; margin: auto; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5rem), 1fr)); gap: .6rem; }
-        .port { padding: .75rem; border: 1px solid #d9e4ec; border-radius: .55rem; background: #fff; }
-        .port-head { display: flex; justify-content: space-between; align-items: baseline; gap: .4rem; margin-bottom: .6rem; }
-        .port output { color: #43596b; font-size: .85rem; }
-        .port output[data-on] { color: #136344; font-weight: 700; }
-        .actions { display: flex; gap: .3rem; }
-        .actions button { flex: 1; padding-inline: .3rem; font-size: .875rem; }
-        #gpio-status { max-width: 48rem; margin: .6rem auto; color: #43596b; font-size: .875rem; }
-        .delay { max-width: 48rem; margin: .8rem auto; align-items: center; flex-wrap: wrap; }
-        .delay output { color: #43596b; }
-        .delay input { width: 8rem; padding: .45rem; border: 1px solid #b7c8d4; border-radius: .35rem; }
+        .motor { max-width: 48rem; margin: .8rem auto; align-items: center; flex-wrap: wrap; }
+        .motor input { width: 8rem; padding: .45rem; border: 1px solid #b7c8d4; border-radius: .35rem; }
+        .motor small { color: #43596b; }
         #error { color: #a01832; }
         #message { flex: 1; min-width: 0; padding: .55rem; }
         #device[data-offline] { color: #a01832; font-weight: 600; }
@@ -55,7 +47,7 @@
     </header>
     <p id="device" role="status">Raspberry Pi 연결 확인 중</p>
     <main>
-        <section id="dashboard" aria-label="카메라 및 GPIO 제어">
+        <section id="dashboard" aria-label="카메라 및 Motor 1 제어">
             <figure class="camera">
                 <div class="frame">
                     <p id="image-placeholder">저장된 이미지가 없습니다.</p>
@@ -63,14 +55,13 @@
                 </div>
                 <figcaption id="image-time" hidden></figcaption>
             </figure>
-            <div id="ports" class="ports" aria-label="GPIO 포트"></div>
-            <form id="delay-form" class="delay">
-                <label for="delay-input">Toggle 지연 (ms)</label>
-                <input id="delay-input" inputmode="numeric" pattern="[0-9]+" maxlength="13" required>
-                <button id="set-delay" type="submit" disabled>설정</button>
-                <span>현재 <output id="current-delay" for="delay-input">미수신</output></span>
+            <form id="motor-form" class="motor">
+                <label for="motor-steps">Motor 1</label>
+                <input id="motor-steps" type="number" min="-500" max="500" step="1"
+                       aria-describedby="motor-help" placeholder="스텝 수" required>
+                <button id="move-motor" type="submit" disabled>이동</button>
+                <small id="motor-help">양수는 전진, 음수는 후진 · 1~500 스텝</small>
             </form>
-            <p id="gpio-status"></p>
         </section>
         <section id="messages-view" aria-label="메시지 보기" hidden>
             <form id="chat">
@@ -98,44 +89,12 @@
         const latestImage = document.querySelector('#latest-image');
         const imagePlaceholder = document.querySelector('#image-placeholder');
         const imageTime = document.querySelector('#image-time');
-        const gpioStatus = document.querySelector('#gpio-status');
-        const delayForm = document.querySelector('#delay-form');
-        const delayInput = document.querySelector('#delay-input');
-        const currentDelay = document.querySelector('#current-delay');
-        const portList = document.querySelector('#ports');
-        const outputs = new Map();
-        const controls = [send, document.querySelector('#set-delay')];
+        const motorForm = document.querySelector('#motor-form');
+        const motorSteps = document.querySelector('#motor-steps');
+        const controls = [send, document.querySelector('#move-motor')];
         let signingKey;
         let sending = false;
         let imageId = null;
-
-        for (const port of [20, 21, 23, 24]) {
-            const card = document.createElement('section');
-            card.className = 'port';
-            card.setAttribute('aria-label', `GPIO ${port}`);
-            const heading = document.createElement('div');
-            heading.className = 'port-head';
-            const title = document.createElement('strong');
-            title.textContent = `GPIO ${port}`;
-            const state = document.createElement('output');
-            state.textContent = '확인 중';
-            outputs.set(port, state);
-            heading.append(title, state);
-            const actions = document.createElement('div');
-            actions.className = 'actions';
-            for (const [action, label] of [['on', 'ON'], ['off', 'OFF'], ['toggle', 'Toggle']]) {
-                const button = document.createElement('button');
-                button.type = 'button';
-                button.textContent = label;
-                button.setAttribute('aria-label', `GPIO ${port} ${label}`);
-                button.disabled = true;
-                button.addEventListener('click', () => sendMessage(`cmd:${port}${action}`));
-                controls.push(button);
-                actions.append(button);
-            }
-            card.append(heading, actions);
-            portList.append(card);
-        }
 
         function updateSend() {
             for (const button of controls) button.disabled = sending || !signingKey;
@@ -201,16 +160,6 @@
             if (id === null) imagePlaceholder.textContent = '저장된 이미지가 없습니다.';
             imageTime.hidden = id === null;
             if (data.image) imageTime.textContent = new Date(data.image.uploaded_at * 1000).toLocaleString('ko-KR');
-            for (const [port, output] of outputs) {
-                const value = data.gpio?.ports[String(port)];
-                output.textContent = value === undefined ? '미수신' : value ? 'ON' : 'OFF';
-                output.toggleAttribute('data-on', value === true);
-            }
-            const delay = data.gpio?.delay_ms;
-            currentDelay.textContent = delay == null ? '미수신' : `${delay} ms`;
-            gpioStatus.textContent = data.gpio
-                ? `${data.online ? 'GPIO 확인' : '마지막 GPIO 상태'} · ${new Date(data.gpio.observed_at * 1000).toLocaleString('ko-KR')}`
-                : 'GPIO 상태를 아직 받지 못했습니다.';
         }
 
         latestImage.addEventListener('load', () => {
@@ -293,9 +242,14 @@
             sendMessage(message.value, true);
         });
 
-        delayForm.addEventListener('submit', event => {
+        motorForm.addEventListener('submit', event => {
             event.preventDefault();
-            if (delayForm.reportValidity()) sendMessage(`cmd:${delayInput.value}delay`);
+            const steps = motorSteps.valueAsNumber;
+            if (steps === 0) {
+                error.textContent = '0이 아닌 스텝 수를 입력하세요.';
+                return;
+            }
+            sendMessage(`motor1:${steps}`);
         });
 
         function selectView() {
