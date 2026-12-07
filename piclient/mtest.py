@@ -5,6 +5,8 @@ from contextlib import closing
 
 from chat_client import StepperMotor
 
+TEST_PHASE_SECONDS = 0.020
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -22,7 +24,7 @@ def main():
 
     try:
         with closing(StepperMotor(pins)) as motor:
-            motor.move(args.step)
+            motor.move(args.step, phase_seconds=TEST_PHASE_SECONDS)
     except KeyboardInterrupt:
         parser.exit(130, "Motor movement interrupted\n")
     print(f"{args.step:+d} steps completed")

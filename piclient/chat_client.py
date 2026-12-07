@@ -32,8 +32,11 @@ LOG_DIR = Path("/tmp")
 LOG_NAME = re.compile(r"pi[0-9]{8}\.log")
 LOG_RETENTION_SECONDS = 48 * 60 * 60
 MOTOR1_PINS = (20, 21, 16, 26)
-MOTOR1_PHASES = ((1, 1, 0, 0), (0, 1, 1, 0), (0, 0, 1, 1), (1, 0, 0, 1))
-MOTOR1_STEP_SECONDS = 0.004
+MOTOR1_PHASES = (
+    (1, 0, 0, 0), (1, 1, 0, 0), (0, 1, 0, 0), (0, 1, 1, 0),
+    (0, 0, 1, 0), (0, 0, 1, 1), (0, 0, 0, 1), (1, 0, 0, 1),
+)
+MOTOR1_PHASE_SECONDS = 0.002
 MOTOR1_MAX_STEPS = 500
 MOTOR1_COMMAND = re.compile(r"motor1:([+-]?[0-9]{1,3})")
 logger = logging.getLogger("pi-message")
@@ -106,13 +109,17 @@ class StepperMotor:
         self.move(steps)
         return f"Motor 1: {steps:+d} 스텝 완료"
 
-    def move(self, steps):
+    def move(self, steps, phase_seconds=MOTOR1_PHASE_SECONDS):
+        if steps == 0:
+            return
         direction = 1 if steps > 0 else -1
         try:
-            for _ in range(abs(steps)):
+            self.gpio.output(self.pins, MOTOR1_PHASES[self.phase])
+            time.sleep(phase_seconds)
+            for _ in range(2 * abs(steps)):
                 self.phase = (self.phase + direction) % len(MOTOR1_PHASES)
                 self.gpio.output(self.pins, MOTOR1_PHASES[self.phase])
-                time.sleep(MOTOR1_STEP_SECONDS)
+                time.sleep(phase_seconds)
         finally:
             self.gpio.output(self.pins, self.gpio.LOW)
 

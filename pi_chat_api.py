@@ -4,8 +4,9 @@ import hmac
 import os
 import sqlite3
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Lock
 from typing import Literal
 from uuid import UUID
 
@@ -15,6 +16,8 @@ from starlette.concurrency import run_in_threadpool
 
 MAX_IMAGE_BYTES = 2 * 1024 * 1024
 MAX_MESSAGE_BYTES = 64 * 1024
+DB_LOCK_TIMEOUT = 0.75
+_db_writer = Lock()
 WIFI_REDACTED = "wifi: [내용 숨김]"
 WIFI_REPLIES = {
     "Wi-Fi 인증 오류",
@@ -35,16 +38,43 @@ class Result(BaseModel):
     reply: str = Field(max_length=4030, pattern=r"^\[[1-9][0-9]{0,18}\] ")
 
 
-def connect():
+def connect(timeout=DB_LOCK_TIMEOUT):
     path = os.getenv("PI_CHAT_DB", str(Path(__file__).with_name("pi-chat.sqlite3")))
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path, timeout=timeout)
     db.row_factory = sqlite3.Row
     return db
 
 
+def database_busy():
+    return HTTPException(503, "Pi chat database is busy", headers={"Retry-After": "1"})
+
+
+@contextmanager
+def request_db(*, write=False):
+    if write and not _db_writer.acquire(timeout=DB_LOCK_TIMEOUT):
+        raise database_busy()
+    try:
+        with closing(connect()) as db, db:
+            yield db
+    except sqlite3.OperationalError as exc:
+        # Python 3.10 does not expose sqlite_errorcode.
+        if str(exc).startswith(("database is locked", "database table is locked",
+                                "database schema is locked", "database is busy")):
+            raise database_busy() from exc
+        raise
+    finally:
+        if write:
+            _db_writer.release()
+
+
 def init_chat_db():
-    with closing(connect()) as db, db:
+    with closing(connect(timeout=5)) as db, db:
+        version = sqlite3.sqlite_version_info
+        # Older SQLite releases have a WAL-reset race with concurrent connections.
+        if version >= (3, 51, 3) or version in {(3, 44, 6), (3, 50, 7)}:
+            db.execute("PRAGMA journal_mode=WAL").fetchone()
         db.executescript("""
+            BEGIN IMMEDIATE;
             CREATE TABLE IF NOT EXISTS messages (
                 seq INTEGER PRIMARY KEY,
                 id TEXT UNIQUE NOT NULL,
@@ -63,7 +93,6 @@ def init_chat_db():
                 jpeg BLOB NOT NULL
             );
         """)
-        db.execute("BEGIN IMMEDIATE")
         columns = {row["name"] for row in db.execute("PRAGMA table_info(messages)")}
         if "reply" not in columns:
             db.execute("ALTER TABLE messages ADD COLUMN reply TEXT")
@@ -73,6 +102,7 @@ def init_chat_db():
                 UPDATE messages SET signature = '', outcome = 'signature_error'
                 WHERE outcome IS NULL
             """)
+        db.execute("CREATE INDEX IF NOT EXISTS messages_pending ON messages(seq) WHERE outcome IS NULL")
 
 
 def require_pi(authorization: str = Header(default="")):
@@ -89,12 +119,12 @@ def device_is_online(db):
 
 
 def save_camera_image(jpeg: bytes):
-    with closing(connect()) as db, db:
+    with request_db(write=True) as db:
         db.execute("INSERT INTO camera_images (uploaded_at, jpeg) VALUES (?, ?)", (time.time(), jpeg))
 
 
 def queue_message(payload):
-    with closing(connect()) as db, db:
+    with request_db(write=True) as db:
         try:
             db.execute(
                 "INSERT INTO messages (id, message, signature) VALUES (?, ?, ?)",
@@ -110,7 +140,7 @@ def create_chat_router(require_login):
     @router.get("", dependencies=[Depends(require_login)])
     def history(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        with closing(connect()) as db:
+        with request_db() as db:
             online = device_is_online(db)
             rows = db.execute("""
                 SELECT id, outcome,
@@ -127,7 +157,7 @@ def create_chat_router(require_login):
     @router.get("/dashboard", dependencies=[Depends(require_login)])
     def dashboard(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        with closing(connect()) as db:
+        with request_db() as db:
             online = device_is_online(db)
             image = db.execute("""
                 SELECT id, uploaded_at FROM camera_images ORDER BY id DESC LIMIT 1
@@ -154,8 +184,12 @@ def create_chat_router(require_login):
     @router.post("/next", dependencies=[Depends(require_pi)])
     def poll(response: Response):
         response.headers["Cache-Control"] = "no-store"
-        with closing(connect()) as db, db:
-            db.execute("INSERT OR REPLACE INTO heartbeat VALUES (1, ?)", (time.time(),))
+        with request_db(write=True) as db:
+            db.execute("""
+                INSERT INTO heartbeat (id, polled_at) VALUES (1, ?)
+                ON CONFLICT(id) DO UPDATE SET polled_at = excluded.polled_at
+            """, (time.time(),))
+        with request_db() as db:
             row = db.execute("""
                 SELECT id, message, signature FROM messages
                 WHERE outcome IS NULL ORDER BY seq LIMIT 1
@@ -170,7 +204,7 @@ def create_chat_router(require_login):
             result.reply.encode("utf-8")
         except UnicodeEncodeError:
             raise HTTPException(422, "Reply is not valid UTF-8") from None
-        with closing(connect()) as db, db:
+        with request_db(write=True) as db:
             db.execute("PRAGMA secure_delete = ON")
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT message FROM messages WHERE id = ?", (str(message_id),)).fetchone()
@@ -208,7 +242,7 @@ def create_chat_router(require_login):
     @router.get("/images", dependencies=[Depends(require_login)])
     def list_camera_images(response: Response, before: int | None = None):
         response.headers["Cache-Control"] = "no-store"
-        with closing(connect()) as db:
+        with request_db() as db:
             query = "SELECT id, uploaded_at FROM camera_images"
             if before is None:
                 rows = db.execute(query + " ORDER BY id DESC LIMIT 51").fetchall()
@@ -218,7 +252,7 @@ def create_chat_router(require_login):
 
     @router.get("/images/{image_id}", dependencies=[Depends(require_login)])
     def get_camera_image(image_id: int):
-        with closing(connect()) as db:
+        with request_db() as db:
             row = db.execute("SELECT jpeg FROM camera_images WHERE id = ?", (image_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "Image not found")
@@ -228,7 +262,7 @@ def create_chat_router(require_login):
 
     @router.delete("/images", status_code=204, dependencies=[Depends(require_login)])
     def delete_camera_images():
-        with closing(connect()) as db, db:
+        with request_db(write=True) as db:
             db.execute("DELETE FROM camera_images")
 
     return router
