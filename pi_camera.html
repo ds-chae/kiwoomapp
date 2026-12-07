@@ -23,6 +23,8 @@
         .original img { display: block; max-width: none; }
         figcaption { padding-top: .5rem; }
         .item-actions { margin-top: .5rem; }
+        .error-record { padding: .75rem; background: #edf3f8; border-radius: .5rem; }
+        .error-record pre { white-space: pre-wrap; overflow-wrap: anywhere; }
     </style>
 </head>
 <body>
@@ -31,7 +33,10 @@
     <div class="toolbar" aria-label="카메라 항목 종류">
         <button id="show-images" type="button" aria-pressed="true">이미지</button>
         <button id="show-videos" type="button" aria-pressed="false">동영상</button>
+        <button id="show-errors" type="button" aria-pressed="false">오류 기록</button>
         <button id="refresh" type="button">새로고침</button>
+        <button id="delete-selected" class="delete" type="button" disabled>선택 삭제</button>
+        <span id="selection-count" aria-live="polite"></span>
     </div>
     <p id="status" role="status"></p>
     <main id="gallery" aria-label="최근 카메라 이미지"></main>
@@ -57,12 +62,16 @@
         const refresh = document.querySelector('#refresh');
         const imagesButton = document.querySelector('#show-images');
         const videosButton = document.querySelector('#show-videos');
+        const errorsButton = document.querySelector('#show-errors');
+        const deleteSelected = document.querySelector('#delete-selected');
+        const selectionCount = document.querySelector('#selection-count');
         const more = document.querySelector('#more');
         const imageDialog = document.querySelector('#image-dialog');
         const originalImage = document.querySelector('#original-image');
         const videoDialog = document.querySelector('#video-dialog');
         const videoTitle = document.querySelector('#video-title');
         const player = document.querySelector('#player');
+        const selected = {images: new Set(), videos: new Set()};
         let type = 'images';
         let before = null;
         let busy = false;
@@ -74,21 +83,31 @@
             player.load();
         });
 
-        async function request(url, method = 'GET') {
-            const response = await fetch(url, {method, cache: 'no-store', signal: AbortSignal.timeout(10000)});
+        async function request(url, options = {}) {
+            const response = await fetch(url, {cache: 'no-store', signal: AbortSignal.timeout(10000), ...options});
             if (response.status === 401) location.replace('/stock/login?next=pi-camera');
-            if (method === 'DELETE' && response.status === 404) return response;
             if (!response.ok) throw new Error('HTTP ' + response.status);
             return response;
         }
 
         function setBusy(value) {
             busy = value;
-            refresh.disabled = more.disabled = imagesButton.disabled = videosButton.disabled = value;
-            for (const button of gallery.querySelectorAll('.delete')) button.disabled = value;
+            refresh.disabled = more.disabled = imagesButton.disabled = videosButton.disabled = errorsButton.disabled = value;
+            for (const control of gallery.querySelectorAll('input[type="checkbox"], .delete-log')) control.disabled = value;
+            updateSelection();
+        }
+
+        function updateSelection() {
+            const count = selected.images.size + selected.videos.size;
+            deleteSelected.hidden = selectionCount.hidden = type === 'camera-errors';
+            deleteSelected.disabled = busy || count === 0 || type === 'camera-errors';
+            selectionCount.textContent = count
+                ? `이미지 ${selected.images.size}개 · 동영상 ${selected.videos.size}개 선택`
+                : '';
         }
 
         function emptyStatus() {
+            if (type === 'camera-errors') return '저장된 오류 기록이 없습니다.';
             return type === 'videos' ? '저장된 동영상이 없습니다.' : '저장된 이미지가 없습니다.';
         }
 
@@ -97,10 +116,12 @@
         }
 
         function createItem(item) {
-            const isVideo = type === 'videos';
+            const kind = type;
+            const isVideo = kind === 'videos';
             const label = isVideo ? '동영상' : '이미지';
-            const src = api + type + '/' + item.id;
+            const src = api + kind + '/' + item.id;
             const figure = document.createElement('figure');
+            figure.dataset.id = item.id;
             const preview = document.createElement('button');
             const caption = document.createElement('figcaption');
             caption.textContent = isVideo
@@ -130,35 +151,51 @@
                 });
                 preview.append(picture);
             }
-            const actions = document.createElement('div');
+            const actions = document.createElement('label');
             actions.className = 'item-actions';
+            const checkbox = document.createElement('input');
+            checkbox.type = 'checkbox';
+            checkbox.checked = selected[kind].has(item.id);
+            checkbox.setAttribute('aria-label', caption.textContent + ' ' + label + ' 선택');
+            checkbox.addEventListener('change', () => {
+                if (checkbox.checked) selected[kind].add(item.id);
+                else selected[kind].delete(item.id);
+                updateSelection();
+            });
+            actions.append(checkbox, '선택');
+            figure.append(preview, caption, actions);
+            return figure;
+        }
+
+        function createError(item) {
+            const entry = document.createElement('article');
+            entry.className = 'error-record';
+            const details = document.createElement('details');
+            const summary = document.createElement('summary');
+            summary.textContent = dateText(item.created_at) + ' · ' + item.message;
+            const cause = document.createElement('pre');
+            cause.textContent = item.detail;
+            details.append(summary, cause);
             const remove = document.createElement('button');
             remove.type = 'button';
-            remove.className = 'delete';
-            remove.textContent = '삭제';
-            remove.setAttribute('aria-label', caption.textContent + ' ' + label + ' 삭제');
+            remove.className = 'delete delete-log';
+            remove.textContent = '기록 삭제';
+            remove.setAttribute('aria-label', dateText(item.created_at) + ' 오류 기록 삭제');
             remove.addEventListener('click', async () => {
-                if (busy || !confirm('선택한 ' + label + '을(를) 삭제할까요?')) return;
+                if (busy || !confirm('이 오류 기록을 삭제할까요?')) return;
                 setBusy(true);
                 try {
-                    const response = await request(src, 'DELETE');
-                    figure.remove();
-                    status.textContent = response.status === 404
-                        ? (isVideo ? '이미 삭제된 동영상입니다.' : '이미 변환되었거나 삭제된 이미지입니다.')
-                        : '선택한 항목을 삭제했습니다.';
-                    if (!gallery.childElementCount && before !== null) {
-                        setBusy(false);
-                        await update(true);
-                    }
+                    await request(api + 'camera-errors/' + item.id, {method: 'DELETE'});
+                    entry.remove();
+                    status.textContent = '오류 기록을 삭제했습니다.';
                 } catch {
-                    status.textContent = '삭제하지 못했습니다. 새로고침 후 다시 시도하세요.';
+                    status.textContent = '오류 기록을 삭제하지 못했습니다. 새로고침 후 다시 시도하세요.';
                 } finally {
                     setBusy(false);
                 }
             });
-            actions.append(remove);
-            figure.append(preview, caption, actions);
-            return figure;
+            entry.append(details, remove);
+            return entry;
         }
 
         async function update(append = false) {
@@ -168,7 +205,7 @@
             try {
                 const query = append ? '?before=' + encodeURIComponent(before) : '';
                 const data = await (await request(api + type + query)).json();
-                const items = data[type].map(createItem);
+                const items = data[type].map(type === 'camera-errors' ? createError : createItem);
                 if (append) gallery.append(...items);
                 else gallery.replaceChildren(...items);
                 before = data.next_before;
@@ -183,20 +220,49 @@
 
         refresh.addEventListener('click', () => update());
         more.addEventListener('click', () => update(true));
+        deleteSelected.addEventListener('click', async () => {
+            const selection = {images: [...selected.images], videos: [...selected.videos]};
+            if (busy || (!selection.images.length && !selection.videos.length)) return;
+            if (!confirm(`이미지 ${selection.images.length}개와 동영상 ${selection.videos.length}개를 삭제할까요?`)) return;
+            setBusy(true);
+            try {
+                const response = await request(api + 'media/delete', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify(selection),
+                });
+                const deleted = await response.json();
+                for (const figure of [...gallery.children]) {
+                    if (selected[type].has(Number(figure.dataset.id))) figure.remove();
+                }
+                selected.images.clear();
+                selected.videos.clear();
+                const missing = selection.images.length + selection.videos.length - deleted.images - deleted.videos;
+                status.textContent = `이미지 ${deleted.images}개와 동영상 ${deleted.videos}개를 삭제했습니다.`
+                    + (missing ? ` 변환되었거나 이미 삭제된 항목 ${missing}개는 제외했습니다.` : '');
+            } catch {
+                status.textContent = '선택 삭제를 완료하지 못했습니다. 다시 시도하세요.';
+            } finally {
+                setBusy(false);
+            }
+        });
         function selectType(value) {
             if (busy || type === value) return;
             type = value;
             before = null;
             more.hidden = true;
-            more.textContent = type === 'videos' ? '이전 동영상 더 보기' : '이전 이미지 더 보기';
-            gallery.setAttribute('aria-label', type === 'videos' ? '카메라 동영상' : '최근 카메라 이미지');
+            const label = {videos: '동영상', images: '이미지', 'camera-errors': '오류 기록'}[type];
+            more.textContent = `이전 ${label} 더 보기`;
+            gallery.setAttribute('aria-label', '카메라 ' + label);
             imagesButton.setAttribute('aria-pressed', String(type === 'images'));
             videosButton.setAttribute('aria-pressed', String(type === 'videos'));
+            errorsButton.setAttribute('aria-pressed', String(type === 'camera-errors'));
             gallery.replaceChildren();
             update();
         }
         imagesButton.addEventListener('click', () => selectType('images'));
         videosButton.addEventListener('click', () => selectType('videos'));
+        errorsButton.addEventListener('click', () => selectType('camera-errors'));
         update();
     </script>
 </body>

@@ -1,13 +1,14 @@
 """Server-side queue for the Raspberry Pi message UI."""
 
 import hmac
-import logging
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import tempfile
 import time
+from collections import deque
 from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Lock
@@ -24,11 +25,12 @@ VIDEO_FRAMES = 300
 VIDEO_FPS = 10
 DB_LOCK_TIMEOUT = 0.75
 _db_writer = Lock()
+_camera_error_writer = Lock()
 _archive_state = Lock()
 _archive_running = False
 _archive_requested = False
 _archive_retry_after = 0.0
-logger = logging.getLogger(__name__)
+_pending_camera_errors = deque(maxlen=100)
 MOTOR_CONFIG = re.compile(r"motor([12])-config:([0-9]{1,2}(?:,[0-9]{1,2}){3});([0-9]{1,3})")
 WIFI_REDACTED = "wifi: [내용 숨김]"
 WIFI_REPLIES = {
@@ -48,6 +50,14 @@ class Message(BaseModel):
 class Result(BaseModel):
     outcome: Literal["verified", "signature_error"]
     reply: str = Field(max_length=4030, pattern=r"^\[[1-9][0-9]{0,18}\] ")
+
+
+MediaId = Annotated[int, Field(strict=True, ge=1, le=2**63 - 1)]
+
+
+class MediaSelection(BaseModel):
+    images: list[MediaId] = Field(default_factory=list, max_length=5000)
+    videos: list[MediaId] = Field(default_factory=list, max_length=5000)
 
 
 MotorPin = Annotated[int, Field(strict=True, ge=0, le=27)]
@@ -70,8 +80,10 @@ class MotorSettingsSnapshot(BaseModel):
         return self
 
 
-def connect(timeout=DB_LOCK_TIMEOUT):
-    path = os.getenv("PI_CHAT_DB", str(Path(__file__).with_name("pi-chat.sqlite3")))
+def connect(timeout=DB_LOCK_TIMEOUT, *, error_log=False):
+    path = Path(os.getenv("PI_CHAT_DB", str(Path(__file__).with_name("pi-chat.sqlite3"))))
+    if error_log:
+        path = path.with_suffix(".camera-errors.sqlite3")
     db = sqlite3.connect(path, timeout=timeout)
     db.row_factory = sqlite3.Row
     return db
@@ -82,11 +94,12 @@ def database_busy():
 
 
 @contextmanager
-def request_db(*, write=False):
-    if write and not _db_writer.acquire(timeout=DB_LOCK_TIMEOUT):
+def request_db(*, write=False, error_log=False):
+    writer = _camera_error_writer if error_log else _db_writer
+    if write and not writer.acquire(timeout=DB_LOCK_TIMEOUT):
         raise database_busy()
     try:
-        with closing(connect()) as db, db:
+        with closing(connect(error_log=error_log)) as db, db:
             yield db
     except sqlite3.OperationalError as exc:
         # Python 3.10 does not expose sqlite_errorcode.
@@ -96,7 +109,7 @@ def request_db(*, write=False):
         raise
     finally:
         if write:
-            _db_writer.release()
+            writer.release()
 
 
 def init_chat_db():
@@ -147,6 +160,15 @@ def init_chat_db():
                 WHERE outcome IS NULL
             """)
         db.execute("CREATE INDEX IF NOT EXISTS messages_pending ON messages(seq) WHERE outcome IS NULL")
+    with closing(connect(timeout=5, error_log=True)) as db, db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS camera_errors (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at REAL NOT NULL,
+                message TEXT NOT NULL,
+                detail TEXT NOT NULL
+            )
+        """)
 
 
 def require_pi(authorization: str = Header(default="")):
@@ -174,6 +196,9 @@ def archive_camera_batch():
         """, (VIDEO_FRAMES,)).fetchall()
     if len(frames) < VIDEO_FRAMES:
         return False
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg is None:
+        raise FileNotFoundError(2, "FFmpeg executable not found", "ffmpeg")
 
     frame_ids = [frame["id"] for frame in frames]
     with tempfile.TemporaryDirectory(prefix="pi-camera-") as directory:
@@ -191,7 +216,7 @@ def archive_camera_batch():
                 (path / f"frame-{index:03d}.jpg").write_bytes(image["jpeg"])
         output = path / "clip.mp4"
         result = subprocess.run([
-            "ffmpeg", "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-xerror",
             "-progress", "pipe:1", "-framerate", str(VIDEO_FPS), "-start_number", "0",
             "-i", str(path / "frame-%03d.jpg"), "-frames:v", str(VIDEO_FRAMES),
             "-vf", "scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1",
@@ -217,6 +242,7 @@ def archive_camera_batch():
 def archive_camera_images():
     global _archive_running, _archive_requested, _archive_retry_after
     try:
+        save_pending_camera_errors()
         while True:
             while archive_camera_batch():
                 pass
@@ -225,11 +251,39 @@ def archive_camera_images():
                     _archive_running = False
                     return
                 _archive_requested = False
-    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, HTTPException):
-        logger.exception("Pi camera video conversion failed")
+    except (OSError, ValueError, sqlite3.Error, subprocess.SubprocessError, HTTPException) as exc:
+        record_camera_error(exc)
         with _archive_state:
             _archive_running = _archive_requested = False
             _archive_retry_after = time.monotonic() + 30
+
+
+def record_camera_error(exc):
+    message = "카메라 동영상 변환 실패"
+    detail = str(exc)
+    if isinstance(exc, FileNotFoundError) and exc.filename == "ffmpeg":
+        message = "FFmpeg를 실행 경로에서 찾을 수 없습니다."
+    elif isinstance(exc, subprocess.TimeoutExpired):
+        message = "FFmpeg 변환 제한 시간을 초과했습니다."
+    elif isinstance(exc, subprocess.CalledProcessError):
+        detail = (exc.stderr or "").strip() or f"FFmpeg 종료 코드: {exc.returncode}"
+    elif isinstance(exc, HTTPException):
+        detail = str(exc.detail)
+    _pending_camera_errors.append((time.time(), message, detail[:4000]))
+    save_pending_camera_errors()
+
+
+def save_pending_camera_errors():
+    if not _pending_camera_errors:
+        return
+    try:
+        with request_db(write=True, error_log=True) as db:
+            db.executemany("INSERT INTO camera_errors (created_at, message, detail) VALUES (?, ?, ?)",
+                           _pending_camera_errors)
+    except (sqlite3.Error, HTTPException):
+        # Keep pending entries for the next archive run if the log DB is temporarily unavailable.
+        return
+    _pending_camera_errors.clear()
 
 
 def schedule_camera_archive(tasks):
@@ -478,5 +532,39 @@ def create_chat_router(require_login):
             deleted = db.execute("DELETE FROM camera_videos WHERE id = ?", (video_id,))
             if not deleted.rowcount:
                 raise HTTPException(404, "Video not found")
+
+    @router.post("/media/delete", dependencies=[Depends(require_login)])
+    def delete_media(selection: MediaSelection):
+        if not selection.images and not selection.videos:
+            raise HTTPException(422, "Select at least one image or video")
+        deleted = {"images": 0, "videos": 0}
+        with request_db(write=True) as db:
+            for kind, ids in (("images", selection.images), ("videos", selection.videos)):
+                unique_ids = list(dict.fromkeys(ids))
+                for offset in range(0, len(unique_ids), 500):
+                    batch = unique_ids[offset:offset + 500]
+                    placeholders = ",".join("?" for _ in batch)
+                    cursor = db.execute(f"DELETE FROM camera_{kind} WHERE id IN ({placeholders})", batch)
+                    deleted[kind] += cursor.rowcount
+        return deleted
+
+    @router.get("/camera-errors", dependencies=[Depends(require_login)])
+    def list_camera_errors(response: Response, before: int | None = None):
+        response.headers["Cache-Control"] = "no-store"
+        with request_db(error_log=True) as db:
+            query = "SELECT id, created_at, message, detail FROM camera_errors"
+            if before is None:
+                rows = db.execute(query + " ORDER BY id DESC LIMIT 51").fetchall()
+            else:
+                rows = db.execute(query + " WHERE id < ? ORDER BY id DESC LIMIT 51", (before,)).fetchall()
+        return {"camera-errors": [dict(row) for row in rows[:50]],
+                "next_before": rows[49]["id"] if len(rows) > 50 else None}
+
+    @router.delete("/camera-errors/{error_id}", status_code=204, dependencies=[Depends(require_login)])
+    def delete_camera_error(error_id: int):
+        with request_db(write=True, error_log=True) as db:
+            deleted = db.execute("DELETE FROM camera_errors WHERE id = ?", (error_id,))
+            if not deleted.rowcount:
+                raise HTTPException(404, "Camera error not found")
 
     return router

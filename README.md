@@ -196,15 +196,21 @@ Pi는 USB 카메라의 1280×720 MJPEG 스트림을 계속 열어 둡니다. 노
 
 PC에서 [Pi 카메라 화면](https://sojucoin.com/stock/pi-camera)에 접속하고
 로그인하면 **이미지**와 **동영상** 목록을 볼 수 있습니다. 항목을 선택하면
-원본 이미지를 보거나 동영상을 재생할 수 있습니다. 각 항목의 **삭제** 버튼은
-해당 이미지 또는 동영상 한 건을 삭제합니다.
+원본 이미지를 보거나 동영상을 재생할 수 있습니다. 각 항목의 **선택**에
+체크하고 **선택 삭제**를 누르면 선택한 이미지와 동영상이 함께 삭제됩니다.
+탭을 바꾸거나 다음 페이지를 불러와도 선택은 유지됩니다.
 
 서버는 가장 오래된 JPEG부터 300장씩 10fps로 인코딩해 약 30초 길이의
 H.264 MP4를 만듭니다. MP4 저장과 원본 300장 삭제는 하나의 DB 트랜잭션으로
 처리합니다. 변환에는 서버의 PATH에 있는 `libx264` 지원 FFmpeg가 필요합니다.
 이미지와 동영상은 `PI_CHAT_DB`에 보관합니다. HTTPS 프록시에서
 `/stock/pi-camera`와 `/stock/api/pi-chat/images`, `/stock/api/pi-chat/videos`
-하위 경로를 전달합니다.
+하위 경로 및 `/stock/api/pi-chat/media/delete`,
+`/stock/api/pi-chat/camera-errors` 하위 경로를 전달합니다.
+
+카메라 변환 오류는 별도 SQLite 파일에 쌓입니다. 기본 경로는
+`pi-chat.camera-errors.sqlite3`이며, **오류 기록** 탭에서 원인을
+열어 보거나 개별 기록을 삭제할 수 있습니다.
 
 | API | 인증 | 동작 |
 | --- | --- | --- |
@@ -215,6 +221,9 @@ H.264 MP4를 만듭니다. MP4 저장과 원본 300장 삭제는 하나의 DB �
 | `GET /stock/api/pi-chat/videos` | 로그인 세션 | 최신 MP4 목록. `before`로 이전 페이지 조회 |
 | `GET /stock/api/pi-chat/videos/{id}` | 로그인 세션 | MP4 재생 및 바이트 범위 요청 |
 | `DELETE /stock/api/pi-chat/videos/{id}` | 로그인 세션 | 선택한 MP4 삭제 |
+| `POST /stock/api/pi-chat/media/delete` | 로그인 세션 | `images`와 `videos`에 담긴 ID만 한 번에 삭제 |
+| `GET /stock/api/pi-chat/camera-errors` | 로그인 세션 | 변환 오류 기록. `before`로 이전 페이지 조회 |
+| `DELETE /stock/api/pi-chat/camera-errors/{id}` | 로그인 세션 | 선택한 오류 기록 삭제 |
 
 ### COM6 배포와 검증 기록
 
