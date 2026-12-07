@@ -32,13 +32,15 @@ LOG_DIR = Path("/tmp")
 LOG_NAME = re.compile(r"pi[0-9]{8}\.log")
 LOG_RETENTION_SECONDS = 48 * 60 * 60
 MOTOR1_PINS = (20, 21, 16, 26)
-MOTOR1_PHASES = (
+MOTOR_PHASES = (
     (1, 0, 0, 0), (1, 1, 0, 0), (0, 1, 0, 0), (0, 1, 1, 0),
     (0, 0, 1, 0), (0, 0, 1, 1), (0, 0, 0, 1), (1, 0, 0, 1),
 )
-MOTOR1_PHASE_SECONDS = 0.002
-MOTOR1_MAX_STEPS = 500
-MOTOR1_COMMAND = re.compile(r"motor1:([+-]?[0-9]{1,3})")
+DEFAULT_MOTOR_DELAY_MS = 4
+MOTOR_MAX_STEPS = 500
+MOTOR_COMMAND = re.compile(r"motor([12]):([+-]?[0-9]{1,3})")
+MOTOR_CONFIG = re.compile(r"motor([12])-config:([0-9]{1,2}(?:,[0-9]{1,2}){3});([0-9]{1,3})")
+MOTOR_CONFIG_SAVED = "모터 설정 저장됨"
 logger = logging.getLogger("pi-message")
 
 
@@ -100,25 +102,16 @@ class StepperMotor:
         GPIO.setmode(GPIO.BCM)
         GPIO.setup(self.pins, GPIO.OUT, initial=GPIO.LOW)
 
-    def execute(self, message):
-        match = MOTOR1_COMMAND.fullmatch(message)
-        steps = int(match.group(1)) if match else 0
-        if not 0 < abs(steps) <= MOTOR1_MAX_STEPS:
-            return "Motor 1 오류: -500~500 범위에서 0이 아닌 정수를 입력하세요."
-
-        self.move(steps)
-        return f"Motor 1: {steps:+d} 스텝 완료"
-
-    def move(self, steps, phase_seconds=MOTOR1_PHASE_SECONDS):
+    def move(self, steps, phase_seconds=DEFAULT_MOTOR_DELAY_MS / 2000):
         if steps == 0:
             return
         direction = 1 if steps > 0 else -1
         try:
-            self.gpio.output(self.pins, MOTOR1_PHASES[self.phase])
+            self.gpio.output(self.pins, MOTOR_PHASES[self.phase])
             time.sleep(phase_seconds)
             for _ in range(2 * abs(steps)):
-                self.phase = (self.phase + direction) % len(MOTOR1_PHASES)
-                self.gpio.output(self.pins, MOTOR1_PHASES[self.phase])
+                self.phase = (self.phase + direction) % len(MOTOR_PHASES)
+                self.gpio.output(self.pins, MOTOR_PHASES[self.phase])
                 time.sleep(phase_seconds)
         finally:
             self.gpio.output(self.pins, self.gpio.LOW)
@@ -127,23 +120,99 @@ class StepperMotor:
         self.gpio.cleanup(self.pins)
 
 
+class MotorControls:
+    def __init__(self, db):
+        self.db = db
+        self.settings = {}
+        self.motors = {}
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS motor_settings (
+                motor INTEGER PRIMARY KEY, pins TEXT NOT NULL, delay_ms INTEGER NOT NULL
+            )
+        """)
+        with db:
+            db.execute("INSERT OR IGNORE INTO motor_settings VALUES (1, ?, ?)",
+                       (",".join(map(str, MOTOR1_PINS)), DEFAULT_MOTOR_DELAY_MS))
+        for number, pins, delay_ms in db.execute("SELECT motor, pins, delay_ms FROM motor_settings"):
+            self.settings[number] = (tuple(map(int, pins.split(","))), delay_ms)
+
+    def snapshot(self):
+        return {
+            f"motor{number}": {"pins": pins, "delay_ms": delay_ms}
+            for number, (pins, delay_ms) in self.settings.items()
+        }
+
+    def configure(self, number, pin_text, delay_ms):
+        pins = tuple(map(int, pin_text.split(",")))
+        if len(set(pins)) != 4 or any(pin > 27 for pin in pins) or not 2 <= delay_ms <= 100:
+            return "설정 오류: 서로 다른 BCM 포트 4개(0~27)와 지연 2~100 ms를 입력하세요."
+        for other, (other_pins, _) in self.settings.items():
+            if other != number and set(pins).intersection(other_pins):
+                return f"설정 오류: Motor {other}와 포트가 겹칩니다."
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO motor_settings VALUES (?, ?, ?)",
+                            (number, pin_text, delay_ms))
+        previous = self.settings.get(number)
+        self.settings[number] = (pins, delay_ms)
+        if previous and previous[0] != pins and number in self.motors:
+            self.motors.pop(number).close()
+        return MOTOR_CONFIG_SAVED
+
+    def execute(self, message):
+        config = MOTOR_CONFIG.fullmatch(message)
+        if config:
+            number, pins, delay = config.groups()
+            return self.configure(int(number), pins, int(delay))
+        move = MOTOR_COMMAND.fullmatch(message)
+        if not move:
+            return "모터 명령 형식 오류"
+        number, steps = map(int, move.groups())
+        if not 0 < abs(steps) <= MOTOR_MAX_STEPS:
+            return f"Motor {number} 오류: -500~500 범위에서 0이 아닌 정수를 입력하세요."
+        if number not in self.settings:
+            return f"Motor {number} 오류: 먼저 포트를 설정하세요."
+        pins, delay_ms = self.settings[number]
+        if number not in self.motors:
+            self.motors[number] = StepperMotor(pins)
+        self.motors[number].move(steps, phase_seconds=delay_ms / 2000)
+        return f"Motor {number}: {steps:+d} 스텝 완료"
+
+    def close(self):
+        for motor in self.motors.values():
+            motor.close()
+
+
 def motor_reply(db, motor, message_id, message):
+    if MOTOR_CONFIG.fullmatch(message):
+        return motor.execute(message)
     with db:
         # Claim before changing hardware so a retried message cannot repeat a move.
         claimed = db.execute(
             "INSERT OR IGNORE INTO motor_commands (id, reply) VALUES (?, ?)",
-            (message_id, "Motor 1 오류: 이동 중단"),
+            (message_id, "모터 명령 중단"),
         ).rowcount
         if not claimed:
             return db.execute("SELECT reply FROM motor_commands WHERE id = ?", (message_id,)).fetchone()[0]
     try:
         reply = motor.execute(message)
     except (OSError, RuntimeError):
-        logger.exception("Motor 1 command failed")
-        reply = "Motor 1 오류: 하드웨어 구동 실패"
+        logger.exception("Motor command failed")
+        reply = "모터 오류: 하드웨어 구동 실패"
     with db:
         db.execute("UPDATE motor_commands SET reply = ? WHERE id = ?", (reply, message_id))
     return reply
+
+
+def motor_heartbeat(api_url, token, finished):
+    with requests.Session() as session:
+        session.verify = os.getenv("PI_CA_BUNDLE") or True
+        session.headers["Authorization"] = "Bearer " + token
+        while not finished.wait(POLL_INTERVAL):
+            try:
+                session.post(f"{api_url}/next", params={"heartbeat_only": "true"},
+                             timeout=2, allow_redirects=False)
+            except requests.RequestException:
+                logger.warning("Motor heartbeat request failed")
 
 
 def upload_camera_images(api_url, token):
@@ -242,8 +311,8 @@ def run():
 
     state_path = Path(os.getenv("PI_CHAT_STATE_DB", str(DEFAULT_STATE_DB)))
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(StepperMotor()) as motor, \
-            closing(sqlite3.connect(str(state_path))) as db, requests.Session() as session:
+    with closing(sqlite3.connect(str(state_path))) as db, \
+            closing(MotorControls(db)) as motor, requests.Session() as session:
         db.execute("""
             CREATE TABLE IF NOT EXISTS received (
                 seq INTEGER PRIMARY KEY,
@@ -265,7 +334,7 @@ def run():
                 next_cleanup = started + 60
             try:
                 response = session.post(
-                    f"{api_url}/next", timeout=2, allow_redirects=False,
+                    f"{api_url}/next", json=motor.snapshot(), timeout=2, allow_redirects=False,
                 )
                 logger.info("Poll HTTP %s", response.status_code)
                 if response.status_code == 200:
@@ -279,9 +348,16 @@ def run():
                         payload = {"outcome": outcome, "reply": f"[{number}] {reply}"}
                     else:
                         payload = {"outcome": outcome, "reply": f"[{number}] {message}"}
-                    if outcome == "verified" and message.startswith("motor1:"):
-                        reply = motor_reply(db, motor, message_id, message)
-                        payload["reply"] = f"[{number}] {reply}"
+                    if outcome == "verified" and message.startswith(
+                            ("motor1:", "motor2:", "motor1-config:", "motor2-config:")):
+                        finished = threading.Event()
+                        threading.Thread(target=motor_heartbeat, args=(api_url, token, finished),
+                                         daemon=True).start()
+                        try:
+                            reply = motor_reply(db, motor, message_id, message)
+                            payload["reply"] = f"[{number}] {reply}"
+                        finally:
+                            finished.set()
                     result = session.post(
                         f"{api_url}/{message_id}/result",
                         json=payload,

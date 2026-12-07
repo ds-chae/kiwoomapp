@@ -108,7 +108,7 @@ sudo systemctl enable --now pi-message.service
 sudo systemctl status --no-pager pi-message.service
 ```
 
-### Motor 1
+### Motor 1 및 Motor 2
 
 28BYJ 스텝 모터는 ULN2003 드라이버에 연결합니다. 드라이버의 IN1, IN2,
 IN3, IN4는 각각 BCM GPIO 20, 21, 16, 26에 연결하고 Pi와 드라이버의
@@ -121,6 +121,13 @@ GND를 공통으로 연결합니다.
 이동이 끝나면 모터 코일의 전류를 차단합니다. 처리 결과는 **메시지 보기**에
 표시됩니다. Pi는 서명 검증을 통과한 `motor1:` 명령만 실행하며 응답을
 재전송할 때 같은 이동을 반복하지 않습니다.
+
+각 모터의 **설정**에서 IN1~IN4 순서로 서로 다른 BCM 번호 네 개를
+공백이나 쉼표로 구분해 입력합니다. 두 모터는 포트를 공유할 수 없습니다.
+풀 스텝 간격은 2~100ms 범위에서 설정할 수 있습니다. Motor 1 기본값은
+`20,21,16,26`과 4ms입니다. Motor 2는 포트를 저장한 뒤 이동할 수 있습니다.
+Pi는 로컬 DB에 보관한 두 모터의 포트와 간격을 폴링할 때 서버에 전송합니다.
+서버가 받은 설정을 DB에 저장하고 제어 화면에 표시합니다.
 
 Pi에서 모터를 직접 테스트할 때는 서비스와 GPIO를 동시에 사용하지 않도록
 `pi-message.service`를 잠시 중지합니다. `chat_client.py`와 같은 디렉터리의
@@ -188,21 +195,26 @@ Pi는 USB 카메라의 1280×720 MJPEG 스트림을 계속 열어 둡니다. 노
 그룹 권한으로도 실행됩니다.
 
 PC에서 [Pi 카메라 화면](https://sojucoin.com/stock/pi-camera)에 접속하고
-로그인하면 이미지가 서버에 도착한
-최신순으로 표시됩니다. **새로고침**으로 새 이미지를 불러오고
-**이전 이미지 더 보기**로 다음 50건을 조회합니다. **전체 삭제**는
-저장된 카메라 이미지를 모두 삭제합니다. Pi가 계속 실행 중이면
-삭제 이후에 도착한 이미지부터 다시 표시됩니다.
+로그인하면 **이미지**와 **동영상** 목록을 볼 수 있습니다. 항목을 선택하면
+원본 이미지를 보거나 동영상을 재생할 수 있습니다. 각 항목의 **삭제** 버튼은
+해당 이미지 또는 동영상 한 건을 삭제합니다.
 
-이미지는 서버의 기존 `PI_CHAT_DB`에 보관합니다. HTTPS 프록시에서
-`/stock/pi-camera`와 `/stock/api/pi-chat/images` 하위 경로를 전달합니다.
+서버는 가장 오래된 JPEG부터 300장씩 10fps로 인코딩해 약 30초 길이의
+H.264 MP4를 만듭니다. MP4 저장과 원본 300장 삭제는 하나의 DB 트랜잭션으로
+처리합니다. 변환에는 서버의 PATH에 있는 `libx264` 지원 FFmpeg가 필요합니다.
+이미지와 동영상은 `PI_CHAT_DB`에 보관합니다. HTTPS 프록시에서
+`/stock/pi-camera`와 `/stock/api/pi-chat/images`, `/stock/api/pi-chat/videos`
+하위 경로를 전달합니다.
 
 | API | 인증 | 동작 |
 | --- | --- | --- |
 | `POST /stock/api/pi-chat/images` | Pi Bearer 토큰 | `image/jpeg` 본문을 최대 2 MiB까지 저장 |
 | `GET /stock/api/pi-chat/images` | 로그인 세션 | 최신 이미지 목록. `before`로 이전 페이지 조회 |
 | `GET /stock/api/pi-chat/images/{id}` | 로그인 세션 | JPEG 조회 |
-| `DELETE /stock/api/pi-chat/images` | 로그인 세션 | 저장된 이미지 전체 삭제 |
+| `DELETE /stock/api/pi-chat/images/{id}` | 로그인 세션 | 선택한 JPEG 삭제 |
+| `GET /stock/api/pi-chat/videos` | 로그인 세션 | 최신 MP4 목록. `before`로 이전 페이지 조회 |
+| `GET /stock/api/pi-chat/videos/{id}` | 로그인 세션 | MP4 재생 및 바이트 범위 요청 |
+| `DELETE /stock/api/pi-chat/videos/{id}` | 로그인 세션 | 선택한 MP4 삭제 |
 
 ### COM6 배포와 검증 기록
 

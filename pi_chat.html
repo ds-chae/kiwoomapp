@@ -26,6 +26,10 @@
         .motor { max-width: 48rem; margin: .8rem auto; align-items: center; flex-wrap: wrap; }
         .motor input { width: 8rem; padding: .45rem; border: 1px solid #b7c8d4; border-radius: .35rem; }
         .motor small { color: #43596b; }
+        dialog { max-width: min(24rem, calc(100vw - 3rem)); border: 1px solid #b7c8d4; border-radius: .55rem; }
+        dialog::backdrop { background: #18253470; }
+        #motor-config-form { flex-direction: column; }
+        #motor-config-form input { padding: .45rem; }
         #error { color: #a01832; }
         #message { flex: 1; min-width: 0; padding: .55rem; }
         #device[data-offline] { color: #a01832; font-weight: 600; }
@@ -47,7 +51,7 @@
     </header>
     <p id="device" role="status">Raspberry Pi 연결 확인 중</p>
     <main>
-        <section id="dashboard" aria-label="카메라 및 Motor 1 제어">
+        <section id="dashboard" aria-label="카메라 및 모터 제어">
             <figure class="camera">
                 <div class="frame">
                     <p id="image-placeholder">저장된 이미지가 없습니다.</p>
@@ -55,13 +59,39 @@
                 </div>
                 <figcaption id="image-time" hidden></figcaption>
             </figure>
-            <form id="motor-form" class="motor">
-                <label for="motor-steps">Motor 1</label>
-                <input id="motor-steps" type="number" min="-500" max="500" step="1"
-                       aria-describedby="motor-help" placeholder="스텝 수" required>
-                <button id="move-motor" type="submit" disabled>이동</button>
-                <small id="motor-help">양수는 전진, 음수는 후진 · 1~500 스텝</small>
-            </form>
+            <div id="motor-controls">
+                <form class="motor" data-motor="1">
+                    <label for="motor-steps-1">Motor 1</label>
+                    <input id="motor-steps-1" name="steps" type="number" min="-500" max="500" step="1"
+                           aria-describedby="motor-help-1" placeholder="스텝 수" required>
+                    <button type="submit" disabled>이동</button>
+                    <button type="button" class="motor-settings" aria-label="Motor 1 설정">설정</button>
+                    <small id="motor-help-1">양수는 전진, 음수는 후진 · 1~500 스텝</small>
+                </form>
+                <form class="motor" data-motor="2">
+                    <label for="motor-steps-2">Motor 2</label>
+                    <input id="motor-steps-2" name="steps" type="number" min="-500" max="500" step="1"
+                           aria-describedby="motor-help-2" placeholder="스텝 수" required>
+                    <button type="submit" disabled>이동</button>
+                    <button type="button" class="motor-settings" aria-label="Motor 2 설정">설정</button>
+                    <small id="motor-help-2">먼저 포트를 설정하세요.</small>
+                </form>
+            </div>
+            <dialog id="motor-settings-dialog" aria-labelledby="motor-config-title">
+                <form id="motor-config-form">
+                    <h2 id="motor-config-title"></h2>
+                    <label for="motor-pins">BCM 포트 4개 (IN1~IN4 순서)</label>
+                    <input id="motor-pins" maxlength="40" placeholder="20, 21, 16, 26" required>
+                    <small>공백 또는 쉼표로 구분하세요.</small>
+                    <label for="motor-delay">스텝 간격 (ms)</label>
+                    <input id="motor-delay" type="number" min="2" max="100" step="1" required>
+                    <p id="motor-config-error" role="alert" hidden></p>
+                    <div>
+                        <button id="save-motor-settings" type="submit" disabled>저장</button>
+                        <button id="cancel-motor-settings" type="button">취소</button>
+                    </div>
+                </form>
+            </dialog>
         </section>
         <section id="messages-view" aria-label="메시지 보기" hidden>
             <form id="chat">
@@ -89,15 +119,24 @@
         const latestImage = document.querySelector('#latest-image');
         const imagePlaceholder = document.querySelector('#image-placeholder');
         const imageTime = document.querySelector('#image-time');
-        const motorForm = document.querySelector('#motor-form');
-        const motorSteps = document.querySelector('#motor-steps');
-        const controls = [send, document.querySelector('#move-motor')];
+        const motorForms = document.querySelectorAll('.motor');
+        const motorDialog = document.querySelector('#motor-settings-dialog');
+        const motorConfigForm = document.querySelector('#motor-config-form');
+        const motorPins = document.querySelector('#motor-pins');
+        const motorDelay = document.querySelector('#motor-delay');
+        const motorConfigError = document.querySelector('#motor-config-error');
+        const saveMotorSettings = document.querySelector('#save-motor-settings');
+        let motorSettings = {1: {pins: '20,21,16,26', delay_ms: 4}};
+        let editingMotor;
         let signingKey;
         let sending = false;
         let imageId = null;
 
         function updateSend() {
-            for (const button of controls) button.disabled = sending || !signingKey;
+            send.disabled = saveMotorSettings.disabled = sending || !signingKey;
+            for (const form of motorForms) {
+                form.querySelector('[type="submit"]').disabled = sending || !signingKey || !motorSettings[form.dataset.motor];
+            }
         }
 
         function loadSigningKey() {
@@ -145,6 +184,16 @@
         }
 
         function renderDashboard(data) {
+            if (data.motors) {
+                motorSettings = data.motors;
+                updateSend();
+                for (const form of motorForms) {
+                    const settings = motorSettings[form.dataset.motor];
+                    form.querySelector('small').textContent = settings
+                        ? `GPIO ${settings.pins} · ${settings.delay_ms} ms · 양수 전진, 음수 후진`
+                        : '먼저 포트를 설정하세요.';
+                }
+            }
             const id = data.image?.id ?? null;
             if (id !== imageId) {
                 imageId = id;
@@ -229,6 +278,7 @@
                 if (fromForm && message.value === text) message.value = '';
                 sent.textContent = '전송 대기열에 추가했습니다.';
                 await refresh();
+                return true;
             } catch {
                 error.textContent = '전송을 확인하지 못했습니다. 메시지 목록을 확인하세요.';
             } finally {
@@ -242,14 +292,48 @@
             sendMessage(message.value, true);
         });
 
-        motorForm.addEventListener('submit', event => {
+        for (const form of motorForms) {
+            const number = form.dataset.motor;
+            form.addEventListener('submit', event => {
+                event.preventDefault();
+                const steps = form.elements.steps.valueAsNumber;
+                if (steps === 0) {
+                    error.textContent = '0이 아닌 스텝 수를 입력하세요.';
+                    return;
+                }
+                sendMessage(`motor${number}:${steps}`);
+            });
+            form.querySelector('.motor-settings').addEventListener('click', () => {
+                editingMotor = number;
+                const settings = motorSettings[number];
+                document.querySelector('#motor-config-title').textContent = `Motor ${number} 설정`;
+                motorPins.value = settings?.pins ?? '';
+                motorDelay.value = settings?.delay_ms ?? 4;
+                motorConfigError.textContent = '저장하려면 서명 개인키를 먼저 선택하세요.';
+                motorConfigError.hidden = Boolean(signingKey);
+                motorDialog.showModal();
+            });
+        }
+
+        document.querySelector('#cancel-motor-settings').addEventListener('click', () => motorDialog.close());
+        motorConfigForm.addEventListener('submit', async event => {
             event.preventDefault();
-            const steps = motorSteps.valueAsNumber;
-            if (steps === 0) {
-                error.textContent = '0이 아닌 스텝 수를 입력하세요.';
+            const value = motorPins.value.trim();
+            const pins = value.split(/\s*,\s*|\s+/).map(Number);
+            if (!/^\d{1,2}(?:(?:\s*,\s*|\s+)\d{1,2}){3}$/.test(value)
+                    || new Set(pins).size !== 4 || pins.some(pin => pin > 27)) {
+                motorConfigError.textContent = '0~27 사이의 서로 다른 BCM 포트 4개를 입력하세요.';
+                motorConfigError.hidden = false;
                 return;
             }
-            sendMessage(`motor1:${steps}`);
+            motorConfigError.hidden = true;
+            if (await sendMessage(`motor${editingMotor}-config:${pins.join(',')};${motorDelay.valueAsNumber}`)) {
+                motorDialog.close();
+                sent.textContent = '설정을 대기열에 추가했습니다. 처리 결과는 메시지 보기에서 확인할 수 있습니다.';
+            } else if (motorDialog.open) {
+                motorConfigError.textContent = '설정 전송을 확인하지 못했습니다.';
+                motorConfigError.hidden = false;
+            }
         });
 
         function selectView() {

@@ -7,24 +7,32 @@
     <style>
         body { margin: 2rem auto; max-width: 75rem; padding: 0 1rem; color: #182534; font: 1rem system-ui; }
         button { padding: .5rem .8rem; font: inherit; }
-        #delete { color: #9b1231; }
+        .toolbar, .item-actions { display: flex; gap: .5rem; flex-wrap: wrap; align-items: center; }
+        .toolbar [aria-pressed="true"] { font-weight: 700; }
+        .delete { color: #9b1231; }
         #gallery { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); gap: 1rem; }
         figure { margin: 0; padding: .75rem; background: #edf3f8; border-radius: .5rem; }
         .preview { display: block; width: 100%; padding: 0; border: 0; background: #182534; cursor: zoom-in; }
         .preview img { width: 100%; aspect-ratio: 16 / 9; object-fit: contain; display: block; }
+        .clip { min-height: 5rem; color: #fff; cursor: pointer; }
+        #player { display: block; max-width: min(65rem, calc(100vw - 3.5rem)); max-height: calc(100dvh - 7rem); }
         dialog { max-width: calc(100vw - 2rem); max-height: calc(100dvh - 2rem); box-sizing: border-box; padding: .75rem; border: 0; border-radius: .6rem; }
         dialog::backdrop { background: rgb(14 25 36 / .8); }
         dialog header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; margin-bottom: .6rem; }
         .original { overflow: auto; max-height: calc(100dvh - 7rem); }
         .original img { display: block; max-width: none; }
         figcaption { padding-top: .5rem; }
+        .item-actions { margin-top: .5rem; }
     </style>
 </head>
 <body>
     <nav><a href="/stock/pi-chat">제어 화면</a> · <a href="/stock/pi-chat#messages-view">메시지 보기</a></nav>
     <h1>Pi 카메라</h1>
-    <button id="refresh" type="button">새로고침</button>
-    <button id="delete" type="button">전체 삭제</button>
+    <div class="toolbar" aria-label="카메라 항목 종류">
+        <button id="show-images" type="button" aria-pressed="true">이미지</button>
+        <button id="show-videos" type="button" aria-pressed="false">동영상</button>
+        <button id="refresh" type="button">새로고침</button>
+    </div>
     <p id="status" role="status"></p>
     <main id="gallery" aria-label="최근 카메라 이미지"></main>
     <p><button id="more" type="button" hidden>이전 이미지 더 보기</button></p>
@@ -35,76 +43,160 @@
         </header>
         <div class="original"><img id="original-image" alt="Pi 카메라 원본 이미지"></div>
     </dialog>
+    <dialog id="video-dialog" aria-labelledby="video-title">
+        <header>
+            <strong id="video-title"></strong>
+            <form method="dialog"><button>닫기</button></form>
+        </header>
+        <video id="player" controls playsinline preload="metadata"></video>
+    </dialog>
     <script>
-        const api = '/stock/api/pi-chat/images';
+        const api = '/stock/api/pi-chat/';
         const gallery = document.querySelector('#gallery');
         const status = document.querySelector('#status');
         const refresh = document.querySelector('#refresh');
-        const remove = document.querySelector('#delete');
+        const imagesButton = document.querySelector('#show-images');
+        const videosButton = document.querySelector('#show-videos');
         const more = document.querySelector('#more');
         const imageDialog = document.querySelector('#image-dialog');
         const originalImage = document.querySelector('#original-image');
+        const videoDialog = document.querySelector('#video-dialog');
+        const videoTitle = document.querySelector('#video-title');
+        const player = document.querySelector('#player');
+        let type = 'images';
         let before = null;
+        let busy = false;
 
         imageDialog.addEventListener('close', () => originalImage.removeAttribute('src'));
+        videoDialog.addEventListener('close', () => {
+            player.pause();
+            player.removeAttribute('src');
+            player.load();
+        });
 
         async function request(url, method = 'GET') {
             const response = await fetch(url, {method, cache: 'no-store', signal: AbortSignal.timeout(10000)});
             if (response.status === 401) location.replace('/stock/login?next=pi-camera');
+            if (method === 'DELETE' && response.status === 404) return response;
             if (!response.ok) throw new Error('HTTP ' + response.status);
             return response;
         }
 
-        async function update(append = false, clear = false) {
-            refresh.disabled = remove.disabled = more.disabled = true;
-            status.textContent = clear ? '이미지를 삭제하는 중입니다.' : '이미지를 불러오는 중입니다.';
-            try {
-                if (clear) {
-                    await request(api, 'DELETE');
-                    gallery.replaceChildren();
-                    before = null;
-                    more.hidden = true;
-                }
-                const query = append ? '?before=' + encodeURIComponent(before) : '';
-                const {images, next_before} = await (await request(api + query)).json();
-                const items = images.map(item => {
-                    const figure = document.createElement('figure');
-                    const preview = document.createElement('button');
-                    const picture = document.createElement('img');
-                    const caption = document.createElement('figcaption');
-                    caption.textContent = new Date(item.uploaded_at * 1000).toLocaleString('ko-KR');
-                    const src = api + '/' + item.id;
-                    picture.src = src;
-                    picture.alt = '';
-                    picture.loading = 'lazy';
-                    preview.type = 'button';
-                    preview.className = 'preview';
-                    preview.setAttribute('aria-label', caption.textContent + ' 원본 이미지 보기');
-                    preview.addEventListener('click', () => {
-                        originalImage.src = src;
-                        imageDialog.showModal();
-                    });
-                    preview.append(picture);
-                    figure.append(preview, caption);
-                    return figure;
+        function setBusy(value) {
+            busy = value;
+            refresh.disabled = more.disabled = imagesButton.disabled = videosButton.disabled = value;
+            for (const button of gallery.querySelectorAll('.delete')) button.disabled = value;
+        }
+
+        function emptyStatus() {
+            return type === 'videos' ? '저장된 동영상이 없습니다.' : '저장된 이미지가 없습니다.';
+        }
+
+        function dateText(timestamp) {
+            return new Date(timestamp * 1000).toLocaleString('ko-KR');
+        }
+
+        function createItem(item) {
+            const isVideo = type === 'videos';
+            const label = isVideo ? '동영상' : '이미지';
+            const src = api + type + '/' + item.id;
+            const figure = document.createElement('figure');
+            const preview = document.createElement('button');
+            const caption = document.createElement('figcaption');
+            caption.textContent = isVideo
+                ? dateText(item.started_at) + ' ~ ' + dateText(item.ended_at)
+                : dateText(item.uploaded_at);
+            preview.type = 'button';
+            preview.className = 'preview';
+            if (isVideo) {
+                preview.classList.add('clip');
+                preview.textContent = '동영상 재생';
+                preview.setAttribute('aria-label', caption.textContent + ' 동영상 재생');
+                preview.addEventListener('click', () => {
+                    videoTitle.textContent = caption.textContent;
+                    player.src = src;
+                    videoDialog.showModal();
+                    player.play().catch(() => {});
                 });
+            } else {
+                const picture = document.createElement('img');
+                picture.src = src;
+                picture.alt = '';
+                picture.loading = 'lazy';
+                preview.setAttribute('aria-label', caption.textContent + ' 원본 이미지 보기');
+                preview.addEventListener('click', () => {
+                    originalImage.src = src;
+                    imageDialog.showModal();
+                });
+                preview.append(picture);
+            }
+            const actions = document.createElement('div');
+            actions.className = 'item-actions';
+            const remove = document.createElement('button');
+            remove.type = 'button';
+            remove.className = 'delete';
+            remove.textContent = '삭제';
+            remove.setAttribute('aria-label', caption.textContent + ' ' + label + ' 삭제');
+            remove.addEventListener('click', async () => {
+                if (busy || !confirm('선택한 ' + label + '을(를) 삭제할까요?')) return;
+                setBusy(true);
+                try {
+                    const response = await request(src, 'DELETE');
+                    figure.remove();
+                    status.textContent = response.status === 404
+                        ? (isVideo ? '이미 삭제된 동영상입니다.' : '이미 변환되었거나 삭제된 이미지입니다.')
+                        : '선택한 항목을 삭제했습니다.';
+                    if (!gallery.childElementCount && before !== null) {
+                        setBusy(false);
+                        await update(true);
+                    }
+                } catch {
+                    status.textContent = '삭제하지 못했습니다. 새로고침 후 다시 시도하세요.';
+                } finally {
+                    setBusy(false);
+                }
+            });
+            actions.append(remove);
+            figure.append(preview, caption, actions);
+            return figure;
+        }
+
+        async function update(append = false) {
+            if (busy) return;
+            setBusy(true);
+            status.textContent = '불러오는 중입니다.';
+            try {
+                const query = append ? '?before=' + encodeURIComponent(before) : '';
+                const data = await (await request(api + type + query)).json();
+                const items = data[type].map(createItem);
                 if (append) gallery.append(...items);
                 else gallery.replaceChildren(...items);
-                before = next_before;
+                before = data.next_before;
                 more.hidden = before === null;
-                status.textContent = gallery.childElementCount ? '' : '저장된 이미지가 없습니다.';
+                status.textContent = gallery.childElementCount ? '' : emptyStatus();
             } catch {
                 status.textContent = '요청을 완료하지 못했습니다. 새로고침 후 확인하세요.';
             } finally {
-                refresh.disabled = remove.disabled = more.disabled = false;
+                setBusy(false);
             }
         }
 
         refresh.addEventListener('click', () => update());
         more.addEventListener('click', () => update(true));
-        remove.addEventListener('click', () => {
-            if (confirm('현재 저장된 Pi 카메라 이미지를 모두 삭제할까요?')) update(false, true);
-        });
+        function selectType(value) {
+            if (busy || type === value) return;
+            type = value;
+            before = null;
+            more.hidden = true;
+            more.textContent = type === 'videos' ? '이전 동영상 더 보기' : '이전 이미지 더 보기';
+            gallery.setAttribute('aria-label', type === 'videos' ? '카메라 동영상' : '최근 카메라 이미지');
+            imagesButton.setAttribute('aria-pressed', String(type === 'images'));
+            videosButton.setAttribute('aria-pressed', String(type === 'videos'));
+            gallery.replaceChildren();
+            update();
+        }
+        imagesButton.addEventListener('click', () => selectType('images'));
+        videosButton.addEventListener('click', () => selectType('videos'));
         update();
     </script>
 </body>
