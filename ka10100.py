@@ -203,26 +203,27 @@ def call_10072(MY_ACCESS_TOKEN, stk_cd, start_dt):
 
 
 def get_pl(acct, MY_ACCESS_TOKEN, tdy_dt):
-    result_10170 = call_ka10170(MY_ACCESS_TOKEN, tdy_dt, '0')
-    tdy_trde_diary = result_10170['tdy_trde_diary']
     pl = 0
     tdy_pl = []
+    result_10170 = call_ka10170(MY_ACCESS_TOKEN, tdy_dt, '0')
+    if 'tdy_trde_diary' in result_10170:
+        tdy_trde_diary = result_10170['tdy_trde_diary']
 
-    for trde in tdy_trde_diary:
-        stk_cd = trde['stk_cd']
-        if stk_cd:
-            if stk_cd[0] == 'A':
-                stk_cd = stk_cd[1:]
-            pl_trde = call_10072(MY_ACCESS_TOKEN, stk_cd, tdy_dt)
-            tdy_pl.append(pl_trde)
-            dt_stk_div_rlzt_pl = pl_trde['dt_stk_div_rlzt_pl']
-            for rlzt in dt_stk_div_rlzt_pl:
-                stk_nm = rlzt['stk_nm']
-                tdy_sel_pl = int(float(rlzt['tdy_sel_pl']))
-                print(f"Account {acct} {stk_nm} {tdy_sel_pl}")
-                pl += tdy_sel_pl
+        for trde in tdy_trde_diary:
+            stk_cd = trde['stk_cd']
+            if stk_cd:
+                if stk_cd[0] == 'A':
+                    stk_cd = stk_cd[1:]
+                pl_trde = call_10072(MY_ACCESS_TOKEN, stk_cd, tdy_dt)
+                tdy_pl.append(pl_trde)
+                dt_stk_div_rlzt_pl = pl_trde['dt_stk_div_rlzt_pl']
+                for rlzt in dt_stk_div_rlzt_pl:
+                    stk_nm = rlzt['stk_nm']
+                    tdy_sel_pl = int(float(rlzt['tdy_sel_pl']))
+                    print(f"Account {acct} {stk_nm} {tdy_sel_pl}")
+                    pl += tdy_sel_pl
 
-    print(f'Total {acct} profit={pl}')
+        print(f'Total {acct} profit={pl}')
     result_10170['tdy_pl'] = tdy_pl
     return result_10170
 
