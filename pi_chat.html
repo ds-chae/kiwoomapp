@@ -62,16 +62,18 @@
             <div id="motor-controls">
                 <form class="motor" data-motor="1">
                     <label for="motor-steps-1">Motor 1</label>
-                    <input id="motor-steps-1" name="steps" type="number" min="-500" max="500" step="1"
+                    <input id="motor-steps-1" name="steps" type="text" inputmode="text"
                            aria-describedby="motor-help-1" placeholder="스텝 수" required>
+                    <button type="button" class="motor-sign" aria-label="Motor 1 스텝 수 부호 바꾸기">±</button>
                     <button type="submit" disabled>이동</button>
                     <button type="button" class="motor-settings" aria-label="Motor 1 설정">설정</button>
                     <small id="motor-help-1">양수는 전진, 음수는 후진 · 1~500 스텝</small>
                 </form>
                 <form class="motor" data-motor="2">
                     <label for="motor-steps-2">Motor 2</label>
-                    <input id="motor-steps-2" name="steps" type="number" min="-500" max="500" step="1"
+                    <input id="motor-steps-2" name="steps" type="text" inputmode="text"
                            aria-describedby="motor-help-2" placeholder="스텝 수" required>
+                    <button type="button" class="motor-sign" aria-label="Motor 2 스텝 수 부호 바꾸기">±</button>
                     <button type="submit" disabled>이동</button>
                     <button type="button" class="motor-settings" aria-label="Motor 2 설정">설정</button>
                     <small id="motor-help-2">먼저 포트를 설정하세요.</small>
@@ -294,11 +296,17 @@
 
         for (const form of motorForms) {
             const number = form.dataset.motor;
+            const stepsInput = form.elements.steps;
+            form.querySelector('.motor-sign').addEventListener('click', () => {
+                const value = stepsInput.value.trim();
+                stepsInput.value = /^[-−]/.test(value) ? value.slice(1) : '-' + value.replace(/^\+/, '');
+            });
             form.addEventListener('submit', event => {
                 event.preventDefault();
-                const steps = form.elements.steps.valueAsNumber;
-                if (steps === 0) {
-                    error.textContent = '0이 아닌 스텝 수를 입력하세요.';
+                const value = stepsInput.value.trim().replace(/^−/, '-');
+                const steps = Number(value);
+                if (!/^[+-]?[0-9]+$/.test(value) || steps === 0 || Math.abs(steps) > 500) {
+                    error.textContent = '-500~500 범위에서 0이 아닌 정수를 입력하세요.';
                     return;
                 }
                 sendMessage(`motor${number}:${steps}`);
