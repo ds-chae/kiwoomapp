@@ -4693,6 +4693,17 @@ def get_cached_chart_stocks():
     ]
 
 
+@app.get("/api/bun_charts")
+@app.get("/stock/api/bun_charts")
+def get_cached_bun_chart(sk_cd: str):
+    """Return minute candles fetched by get_bun_chart."""
+    with bun_charts_lock:
+        candles = bun_charts.get(sk_cd)
+    if not candles:
+        raise HTTPException(status_code=404, detail="Minute chart not found")
+    return candles
+
+
 @app.get("/api/daily-chart")
 @app.get("/stock/api/daily-chart")
 def get_cached_daily_chart(sk_cd: str):
